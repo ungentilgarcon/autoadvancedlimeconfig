@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -178,27 +180,21 @@ class ModelFixTests(unittest.TestCase):
         self.assertEqual(local.call_args.kwargs["fix_files"], [])
         self.assertEqual(local.call_args.kwargs["custom_defaults"], defaults.read_text())
 
-    def test_build_without_custom_files_keeps_using_asu(self):
-        requests = []
-
-        def metadata(url, data=None, timeout=60):
-            if url.endswith("/.versions.json"):
-                return 200, {"stable_version": "25.12.6"}
-            if url.endswith("/device_packages.json"):
-                return 404, {}
-            requests.append(data)
-            return 500, {"detail": "test failure"}
-
+    def test_build_without_custom_files_includes_autowan_packages_locally(self):
         with contextlib.ExitStack() as stack:
             for item in self.selector_patches():
                 stack.enter_context(item)
-            stack.enter_context(patch.object(deploy, "http_json", side_effect=metadata))
             local = stack.enter_context(patch.object(deploy, "build_local_image"))
-            with self.assertRaisesRegex(deploy.DeployError, "ASU build failed"):
+            deploy.build_image(self.args(no_default_extra_packages=True))
+        self.assertTrue(set(deploy.AUTOWAN_PACKAGES) <= set(local.call_args.kwargs["packages"]))
+
+    def test_build_rejects_removing_required_autowan_package(self):
+        with contextlib.ExitStack() as stack:
+            for item in self.selector_patches():
+                stack.enter_context(item)
+            stack.enter_context(patch.object(deploy, "read_extra_packages", return_value=["-watchping"]))
+            with self.assertRaisesRegex(deploy.DeployError, "requires package watchping"):
                 deploy.build_image(self.args())
-        local.assert_not_called()
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["defaults"], "")
 
     def test_local_overlay_contents_permissions_and_metadata(self):
         source = self.overlay(ARUBA, "usr/sbin/tool", b"private fix", 0o751)
@@ -215,6 +211,13 @@ class ModelFixTests(unittest.TestCase):
             captured["data"] = tool.read_bytes()
             captured["mode"] = tool.stat().st_mode & 0o777
             captured["defaults"] = (files / "etc/uci-defaults/99-custom-defaults").read_text()
+            captured["autowan"] = (files / "usr/sbin/picot-autowan").read_bytes()
+            captured["autowan_mode"] = (files / "usr/sbin/picot-autowan").stat().st_mode & 0o777
+            captured["init"] = (files / "etc/init.d/picot-autowan").read_bytes()
+            captured["guard"] = (files / "etc/init.d/picot-autowan-guard").read_bytes()
+            captured["config"] = (files / "etc/config/picot-autowan").read_text()
+            captured["link"] = (files / "etc/rc.d/S95picot-autowan").readlink().as_posix()
+            captured["guard_link"] = (files / "etc/rc.d/S94picot-autowan-guard").readlink().as_posix()
             images = builder / "bin/targets/ipq40xx/generic"
             images.mkdir(parents=True)
             (images / "openwrt-aruba_ap-303-sysupgrade.bin").write_bytes(b"test image")
@@ -228,14 +231,22 @@ class ModelFixTests(unittest.TestCase):
                 args, config, ARUBA, "25.12.6", [], {}, "", "", "", "",
                 [(source, Path("usr/sbin/tool"))], "#!/bin/sh\nexit 0\n",
             )
-        self.assertEqual(captured, {
-            "data": b"private fix", "mode": 0o751, "defaults": "#!/bin/sh\nexit 0\n",
-        })
+        self.assertEqual(captured["data"], b"private fix")
+        self.assertEqual(captured["mode"], 0o751)
+        self.assertEqual(captured["defaults"], "#!/bin/sh\nexit 0\n")
+        self.assertEqual(captured["autowan"], deploy.AUTOWAN_SCRIPT.read_bytes().replace(b"\r\n", b"\n"))
+        self.assertEqual(captured["autowan_mode"], 0o755)
+        self.assertEqual(captured["init"], deploy.AUTOWAN_INIT.read_bytes().replace(b"\r\n", b"\n"))
+        self.assertEqual(captured["guard"], deploy.AUTOWAN_GUARD_INIT.read_bytes().replace(b"\r\n", b"\n"))
+        self.assertIn("option enabled '1'", captured["config"])
+        self.assertEqual(captured["link"], "../init.d/picot-autowan")
+        self.assertEqual(captured["guard_link"], "../init.d/picot-autowan-guard")
         metadata = json.loads(image.with_name(image.name + ".build.json").read_text())
         self.assertEqual(metadata["model_fixes"][0]["path"], "/usr/sbin/tool")
         self.assertEqual(len(metadata["model_fixes"][0]["sha256"]), 64)
         self.assertEqual(len(metadata["custom_defaults_sha256"]), 64)
         self.assertFalse(metadata["credentials_embedded"])
+        self.assertTrue(metadata["autowan_enabled_by_default"])
         self.assertEqual(image.stat().st_mode & 0o777, 0o600)
 
     def test_credential_files_remain_present_with_model_overlay(self):
@@ -359,13 +370,131 @@ class ModelFixTests(unittest.TestCase):
             ))
             self.assertNotIn("picot-radio-recovery", output.getvalue())
 
-    def test_local_combined_image_is_rejected(self):
-        self.overlay(ARUBA, "opt/tool")
-        with contextlib.ExitStack() as stack:
-            for item in self.selector_patches():
-                stack.enter_context(item)
-            with self.assertRaisesRegex(deploy.DeployError, "sysupgrade"):
-                deploy.build_image(self.args(image_type="combined"))
+    def test_local_non_sysupgrade_image_selection(self):
+        builder = self.root / "builder"
+        builder.mkdir()
+        (builder / "repositories").write_text("", encoding="utf-8")
+        images = builder / "bin/targets/ipq40xx/generic"
+        images.mkdir(parents=True)
+        stale = images / "openwrt-aruba_ap-303-squashfs-factory.bin"
+        stale.write_bytes(b"old")
+
+        def make(command, **kwargs):
+            stale.write_bytes(b"new factory image")
+            (images / "openwrt-aruba_ap-303-squashfs-sysupgrade.bin").write_bytes(b"upgrade")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(deploy.shutil, "which", return_value="/usr/bin/gawk"), \
+             patch.object(deploy, "local_imagebuilder_dir", return_value=(builder, "")), \
+             patch.object(deploy.subprocess, "run", side_effect=make):
+            image = deploy.build_local_image(
+                self.args(image_type="factory"), {"repository_keys": ["YWJjZA=="]}, ARUBA,
+                "25.12.6", [], {}, "", "", "", "", [], None,
+            )
+        self.assertEqual(image.read_bytes(), b"new factory image")
+
+    def test_local_image_selection_does_not_use_stale_output(self):
+        builder = self.root / "builder"
+        builder.mkdir()
+        (builder / "repositories").write_text("", encoding="utf-8")
+        images = builder / "bin/targets/ipq40xx/generic"
+        images.mkdir(parents=True)
+        (images / "openwrt-aruba_ap-303-squashfs-factory.bin").write_bytes(b"old")
+        with patch.object(deploy.shutil, "which", return_value="/usr/bin/gawk"), \
+             patch.object(deploy, "local_imagebuilder_dir", return_value=(builder, "")), \
+             patch.object(deploy.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            with self.assertRaisesRegex(deploy.DeployError, "newly built local factory"):
+                deploy.build_local_image(
+                    self.args(image_type="factory"), {"repository_keys": ["YWJjZA=="]}, ARUBA,
+                    "25.12.6", [], {}, "", "", "", "", [], None,
+                )
+
+    def test_local_image_selection_uses_profile_metadata(self):
+        builder = self.root / "builder"
+        builder.mkdir()
+        (builder / "repositories").write_text("", encoding="utf-8")
+        images = builder / "bin/targets/ipq40xx/generic"
+        images.mkdir(parents=True)
+
+        def make(command, **kwargs):
+            (images / "device-custom.img").write_bytes(b"factory")
+            (images / "profiles.json").write_text(json.dumps({
+                "profiles": {ARUBA["profile"]: {"images": [
+                    {"type": "factory", "name": "device-custom.img"},
+                ]}}
+            }), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(deploy.shutil, "which", return_value="/usr/bin/gawk"), \
+             patch.object(deploy, "local_imagebuilder_dir", return_value=(builder, "")), \
+             patch.object(deploy.subprocess, "run", side_effect=make):
+            image = deploy.build_local_image(
+                self.args(image_type="factory"), {"repository_keys": ["YWJjZA=="]}, ARUBA,
+                "25.12.6", [], {}, "", "", "", "", [], None,
+            )
+        self.assertEqual(image.read_bytes(), b"factory")
+
+    def test_compressed_image_keeps_its_complete_extension(self):
+        builder = self.root / "builder"
+        builder.mkdir()
+        (builder / "repositories").write_text("", encoding="utf-8")
+
+        def make(command, **kwargs):
+            images = builder / "bin/targets/ipq40xx/generic"
+            images.mkdir(parents=True)
+            (images / "openwrt-aruba_ap-303-squashfs-combined.img.gz").write_bytes(b"image")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(deploy.shutil, "which", return_value="/usr/bin/gawk"), \
+             patch.object(deploy, "local_imagebuilder_dir", return_value=(builder, "")), \
+             patch.object(deploy.subprocess, "run", side_effect=make):
+            image = deploy.build_local_image(
+                self.args(image_type="combined"), {"repository_keys": ["YWJjZA=="]}, ARUBA,
+                "25.12.6", [], {}, "", "", "", "", [], None,
+            )
+        self.assertTrue(image.name.endswith("-custom.img.gz"))
+
+    @unittest.skipUnless(shutil.which("make") and shutil.which("awk"), "make and awk required")
+    def test_apk_abi_fix_survives_recursive_make(self):
+        builder = self.root / "builder"
+        builder.mkdir()
+        (builder / "repositories").write_text("", encoding="utf-8")
+        apk = builder / "apk"
+        apk.write_text("#!/bin/sh\nprintf '%s\\n' 'Tags: openwrt:abiversion=20201210 openwrt:section=libs'\n")
+        apk.chmod(0o755)
+        (builder / "Makefile").write_text(
+            f"APK := {apk}\n"
+            "define GetABISuffix\n"
+            "$(shell $(APK) query | awk -F= '{print $$2; exit}')\n"
+            "endef\n"
+            "image:\n\t@$(MAKE) --no-print-directory inner\n"
+            "inner:\n\t@echo 'suffix=$(call GetABISuffix,libustream-mbedtls)'\n",
+            encoding="utf-8",
+        )
+        real_run = subprocess.run
+        captured = {}
+
+        def make(command, **kwargs):
+            if "staging_dir/host/.prereq-build" in command:
+                self.assertEqual(kwargs["env"].get("MAKEFILES"), os.environ.get("MAKEFILES"))
+                return subprocess.CompletedProcess(command, 0, "", "")
+            result = real_run(["make", "image"], cwd=builder, env=kwargs["env"],
+                              capture_output=True, text=True, check=True)
+            captured["output"] = result.stdout
+            images = builder / "bin/targets/ipq40xx/generic"
+            images.mkdir(parents=True)
+            (images / "openwrt-aruba_ap-303-sysupgrade.bin").write_bytes(b"image")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(deploy.shutil, "which", return_value="/usr/bin/gawk"), \
+             patch.object(deploy, "local_imagebuilder_dir", return_value=(builder, "")), \
+             patch.object(deploy.subprocess, "run", side_effect=make):
+            deploy.build_local_image(
+                self.args(), {"repository_keys": ["YWJjZA=="]}, ARUBA,
+                "25.12.6", [], {}, "", "", "", "", [], None,
+            )
+        self.assertIn("suffix=20201210\n", captured["output"])
+        self.assertNotIn("openwrt:section", captured["output"])
 
 
 if __name__ == "__main__":

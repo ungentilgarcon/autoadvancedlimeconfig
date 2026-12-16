@@ -18,6 +18,7 @@ from pathlib import Path
 
 import fleet_file_deploy as deployment
 import fleet_firmware as firmware
+import fleet_gateway_preference as gateway_preference
 import fleet_identity_approvals as identity
 import fleet_mesh_discovery as mesh_discovery
 import fleet_radio_recovery as radio_recovery
@@ -89,6 +90,16 @@ flashing firmware. It replaces the watchdog executable and service, but preserve
 watchdog configuration. When enabled, it may restart the 2.4 GHz radio and interrupt clients.
 Service activation happens after file deployment and cannot be rolled back automatically.</p>
 <button id="radio-check" type="button">Dry run AP-303 workaround</button>
+<h2>Preferred Internet gateway</h2>
+<p>Bias IPv4 and IPv6 Babel defaults toward the named gateway while allowing a better mesh route to win.
+All fleet nodes must be reachable. A local healthy uplink is unchanged.</p>
+<label>Gateway action <select id="gateway-mode"><option value="set">Set preference</option>
+<option value="clear">Remove preference</option></select></label>
+<label>Preferred gateway node name <input id="gateway" type="text"
+placeholder="PICOT-ap-0e9f34"></label>
+<label>Other gateway metric penalty <input id="gateway-penalty" type="number"
+min="1" max="8192" value="256"></label>
+<button id="gateway-check" type="button">Dry run gateway preference</button>
 <h2>Firmware upgrade</h2>
 <p class="warning">Firmware flashing can permanently brick a router and cannot be rolled back
 automatically. Use a matching sysupgrade image, test a pilot, and keep recovery access.
@@ -111,6 +122,8 @@ const discoverInput=document.getElementById("discover"), seedInput=document.getE
 const targetsInput=document.getElementById("targets"), nodeStatus=document.getElementById("node-status");
 const nodeResults=document.getElementById("node-results");
 const radioCheck=document.getElementById("radio-check");
+const gatewayInput=document.getElementById("gateway"), gatewayPenalty=document.getElementById("gateway-penalty");
+const gatewayMode=document.getElementById("gateway-mode"), gatewayCheck=document.getElementById("gateway-check");
 const firmwareInput=document.getElementById("firmware"), firmwareCheck=document.getElementById("firmware-check");
 const firmwareFlash=document.getElementById("firmware-flash"), firmwareStatus=document.getElementById("firmware-status");
 let uploaded=null, planId=null, planNodes=[], planExcluded=[], changeCount=0, revision=0, deploying=false;
@@ -121,7 +134,8 @@ function invalidate(){revision++;planId=null;planKind=null;planNodes=[];planExcl
 firmwarePlan=null;firmwarePhase=null;firmwareNodes=[];firmwarePilot=null;firmwareExcluded=[];firmwareFlash.disabled=true;
 firmwareStatus.textContent=""}
 function updateDry(){dry.disabled=deploying||!uploaded||(!changeCount&&!uploaded.packages.trim());
-firmwareCheck.disabled=deploying||!firmwareInput.files.length;radioCheck.disabled=deploying}
+firmwareCheck.disabled=deploying||!firmwareInput.files.length;radioCheck.disabled=deploying;
+gatewayCheck.disabled=deploying}
 function updatePackageOnly(){
 if(originalInput.files.length||editedInput.files.length)return false;
 uploaded={original:null,edited:null,packages:packagesInput.value};changeCount=0;
@@ -266,6 +280,24 @@ status.textContent="AP-303 workaround dry run passed for: "+result.nodes.join(",
 result.files.join(", ")+". Existing settings are preserved. No files or services were changed."+
 (planExcluded.length?" Excluded unverified candidates: "+planExcluded.map(item=>item.name).join(", ")+".":"");
 }catch(error){if(version===revision)status.textContent="Error: "+error.message}});
+for(const input of [gatewayInput,gatewayPenalty,gatewayMode])input.addEventListener("input",()=>{
+invalidate();status.textContent=""});
+gatewayCheck.addEventListener("click",async()=>{
+invalidate();status.textContent="Checking gateway preference on the fleet (read-only)...";
+const version=revision;
+try{
+const clear=gatewayMode.value==="clear", preferred=clear?"":gatewayInput.value.trim();
+if(!clear&&!preferred)throw new Error("Enter a preferred gateway node name.");
+const result=await post("gateway-check",{inventory:inventoryInput.value,discover:discoverInput.checked,
+seed:seedInput.value.trim(),target_mode:targetMode.value,targets:targetsInput.value,
+preferred,clear,penalty:gatewayPenalty.value});
+if(version!==revision)return;
+planId=result.plan_id;planKind="gateway";planNodes=result.nodes;planExcluded=[];
+deploy.disabled=false;
+status.textContent="Gateway preference dry run passed for: "+result.nodes.join(", ")+". "+
+(result.preferred?"Preferred: "+result.preferred+"; other gateway penalty: "+result.penalty:
+"Preference will be removed")+". "+(result.actions||[]).join("; ")+". No routers were changed.";
+}catch(error){if(version===revision)status.textContent="Error: "+error.message}});
 deploy.addEventListener("click",async()=>{if(!planId)return;
 const answer=prompt("This will change: "+planNodes.join(", ")+". It may disconnect the mesh. "+
 (planExcluded.length?"Unverified candidates excluded: "+planExcluded.map(item=>item.name).join(", ")+". ":"")+
@@ -273,12 +305,15 @@ const answer=prompt("This will change: "+planNodes.join(", ")+". It may disconne
 "activation is not automatically rolled back and can lead to 2.4 GHz radio restarts. ":"")+
 (planKind==="fix"?"Selected init services will be enabled and restarted after file deployment; "+
 "service actions and side effects cannot be automatically rolled back. ":"")+
+(planKind==="gateway"?"Babel routing will be reloaded and may interrupt traffic. ":"")+
 "Packages and their dependencies are not rolled back; partial installation may remain. "+
 "File rollback and synchronization are best effort. Type DEPLOY to proceed:");
 if(answer!=="DEPLOY")return;const id=planId,kind=planKind;invalidate();deploying=true;updateDry();
 status.textContent="Deploying; keep this window open...";
 try{const result=await post("deploy",{plan_id:id,confirmation:answer});
-status.textContent=kind==="radio"?
+status.textContent=kind==="gateway"?
+"Gateway preference applied and Babel configuration verified. Check routing convergence. Change ID: "+result.change_id:
+kind==="radio"?
 "Workaround files deployed. Service restart succeeded on: "+(result.started.join(", ")||"none")+
 ". Disabled by existing settings: "+(result.disabled.join(", ")||"none")+
 ". Check service logs and status. Change ID: "+result.change_id:
@@ -529,7 +564,7 @@ def make_handler(token: str):
             action = self.path.removeprefix(f"/{token}/")
             if self.path != f"/{token}/{action}" or action not in (
                 "nodes", "compare", "dry-run", "deploy", "firmware-check", "firmware-pilot",
-                "firmware-continue", "radio-check", "identity-review", "identity-approve",
+                "firmware-continue", "radio-check", "gateway-check", "identity-review", "identity-approve",
             ):
                 self.reply(404, b"Not found", "text/plain")
                 return
@@ -547,11 +582,11 @@ def make_handler(token: str):
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
                     raise ArchiveError("Invalid request")
-                if action in ("compare", "dry-run", "deploy", "firmware-check", "radio-check",
+                if action in ("compare", "dry-run", "deploy", "firmware-check", "radio-check", "gateway-check",
                               "identity-review", "identity-approve"):
                     with firmware_lock:
                         firmware_plans.clear()
-                if action in ("firmware-check", "firmware-pilot", "firmware-continue", "radio-check",
+                if action in ("firmware-check", "firmware-pilot", "firmware-continue", "radio-check", "gateway-check",
                               "identity-review", "identity-approve"):
                     plans.clear()
                 if action == "identity-review":
@@ -621,6 +656,31 @@ def make_handler(token: str):
                         result.update({"continue_id": continuation, "pilot": plan.nodes[0].name,
                                        "remaining": [node.name for node in plan.nodes[1:]],
                                        "excluded_candidates": excluded})
+                elif action == "gateway-check":
+                    preferred, penalty, clear = payload.get("preferred"), payload.get("penalty"), payload.get("clear")
+                    if (not isinstance(preferred, str) or not isinstance(penalty, str)
+                            or not isinstance(clear, bool) or bool(preferred.strip()) == clear
+                            or not re.fullmatch(r"[0-9]{1,4}", penalty)):
+                        raise ArchiveError("Invalid gateway preference")
+                    targets = payload.get("targets", "")
+                    if (payload.get("target_mode") != "all" or not isinstance(targets, str)
+                            or targets.strip()):
+                        raise ArchiveError("Select all nodes for a consistent gateway preference")
+                    deployment.fleet.load_passwords(deployment.fleet.dl.DEFAULT_PASS_FILE)
+                    nodes, details = resolve_nodes(payload, include_inventory_details=False)
+                    excluded = [item["name"] for item in details if item.get("source") == "discovered"
+                                and item.get("status") != "available"]
+                    if excluded:
+                        raise ArchiveError("Unverified discovered candidates: " + ", ".join(excluded))
+                    planned, expected, hostnames = gateway_preference.prepare(
+                        nodes, preferred.strip() or None, int(penalty), inspect_inventory
+                    )
+                    plan_id = secrets.token_urlsafe(32)
+                    plans[plan_id] = (time.monotonic(), planned, "gateway", expected, hostnames)
+                    result = {"plan_id": plan_id, "nodes": [node.name for node in nodes],
+                              "preferred": preferred.strip(), "penalty": int(penalty),
+                              "actions": [f"{plan.node.name}: {gateway_preference.planned_action(plan)}"
+                                          for plan in planned]}
                 elif action == "radio-check":
                     deployment.fleet.load_passwords(deployment.fleet.dl.DEFAULT_PASS_FILE)
                     nodes, details = resolve_nodes(payload, include_inventory_details=False)
@@ -647,7 +707,11 @@ def make_handler(token: str):
                     verify_target_boards([item.node for item in plan[1]], plan[3], plan[4])
                     mode = ("none" if plan[2] == "radio" else
                             plan[2].removeprefix("fix-") if plan[2].startswith("fix-") else plan[2])
-                    result = {"change_id": deployment.deploy(plan[1], mode)}
+                    result = {"change_id": deployment.deploy(
+                        plan[1], "reload" if plan[2] == "gateway" else mode,
+                        **({"validate_applied": gateway_preference.validate_applied}
+                           if plan[2] == "gateway" else {})
+                    )}
                     if plan[2] == "radio":
                         try:
                             started, disabled = radio_recovery.activate([item.node for item in plan[1]])

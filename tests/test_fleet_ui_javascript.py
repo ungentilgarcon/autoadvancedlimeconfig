@@ -26,7 +26,8 @@ class Element {
 }
 const elements=Object.fromEntries(["form","status","dry","deploy","original","edited","packages","inventory",
  "mode","results","refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
- "firmware","firmware-check","firmware-flash","firmware-status","radio-check"].map(id=>[id,new Element()]));
+ "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
+ "gateway-penalty","gateway-mode","gateway-check"].map(id=>[id,new Element()]));
 elements["target-mode"].value="all";elements.mode.value="none";elements.discover.checked=true;
 let requests=[],promptText="";
 class FileReader {readAsDataURL(file){this.result="data:application/gzip;base64,"+file.data;this.onload()}}
@@ -80,7 +81,8 @@ class Element {
 }
 const elements=Object.fromEntries(["form","status","dry","deploy","original","edited","packages","inventory",
  "mode","results","refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
- "firmware","firmware-check","firmware-flash","firmware-status","radio-check"].map(id=>[id,new Element()]));
+ "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
+ "gateway-penalty","gateway-mode","gateway-check"].map(id=>[id,new Element()]));
 elements.seed.value="root@192.0.2.1";elements.discover.checked=true;elements["target-mode"].value="all";
 let requests=[],accepted=false,promptText="",answer="no";
 const node={name:"old",host:"root@192.0.2.2",hostname:"new",board:"aruba,ap-303",
@@ -138,7 +140,8 @@ class Element {
 const elements = Object.fromEntries(
   ["form", "status", "dry", "deploy", "original", "edited", "packages", "inventory", "mode", "results",
    "refresh-nodes", "node-status", "node-results", "target-mode", "targets", "discover", "seed",
-   "firmware", "firmware-check", "firmware-flash", "firmware-status", "radio-check"]
+   "firmware", "firmware-check", "firmware-flash", "firmware-status", "radio-check",
+   "gateway", "gateway-penalty", "gateway-mode", "gateway-check"]
   .map(id => [id, new Element()]));
 elements.dry.disabled = elements.deploy.disabled = true;
 elements.inventory.value = "fleet-inventory.json";
@@ -159,6 +162,7 @@ const context = {
     return {ok: true, json: async () => path === "nodes" ? {nodes:[]} :
       path === "radio-check" ? {plan_id:"radio",nodes:["a"],files:["/etc/config/picot-radio-recovery"],
                                   excluded_candidates:[]} :
+      path === "gateway-check" ? {plan_id:"gateway",nodes:["a"],preferred:"a",penalty:256} :
       path === "deploy" ? {change_id:"change", started:["a"], disabled:[]} :
       ({plan_id:"plan", nodes:["a"], package_managers:[]})};
   },
@@ -260,6 +264,14 @@ vm.runInNewContext(script, context);
   assert.equal(requests.at(-1).path, "deploy");
   assert.equal(requests.at(-1).payload.plan_id, "radio");
   assert.match(elements.status.textContent, /Service restart succeeded on: a/);
+  elements.gateway.value = "a";
+  elements["gateway-penalty"].value = "256";
+  await elements["gateway-check"].fire("click");
+  assert.equal(requests.at(-1).path, "gateway-check");
+  assert.equal(requests.at(-1).payload.preferred, "a");
+  assert.equal(elements.deploy.disabled, false);
+  elements["gateway-penalty"].fire("input");
+  assert.equal(elements.deploy.disabled, true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(
@@ -288,7 +300,8 @@ class Element {
 const elements = Object.fromEntries(
   ["form","status","dry","deploy","original","edited","packages","inventory","mode","results",
    "refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
-   "firmware","firmware-check","firmware-flash","firmware-status","radio-check"].map(id => [id, new Element()]));
+   "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
+   "gateway-penalty","gateway-mode","gateway-check"].map(id => [id, new Element()]));
 elements.inventory.value = "inventory.json"; elements.mode.value = "none";
 elements.discover.checked = true; elements["target-mode"].value = "models";
 elements.targets.value = "aruba_ap-303";

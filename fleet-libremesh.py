@@ -612,6 +612,36 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- main
 
+def cmd_gateway(args: argparse.Namespace) -> int:
+    import fleet_gateway_preference as gateway
+    from fleet_archive import ArchiveError
+
+    try:
+        controller = gateway.deployment.fleet
+        controller.load_passwords(args.pass_file)
+        nodes, _ = controller.load_inventory(args.inventory)
+        plans, _, _ = gateway.prepare(
+            nodes, args.preferred, args.penalty, gateway.inspect_inventory
+        )
+        print("Gateway preference:", args.preferred or "cleared")
+        print(f"Other gateway penalty: {args.penalty}")
+        for plan in plans:
+            print(f"  {plan.node.name}: {gateway.planned_action(plan)}")
+        if args.dry_run:
+            print("Dry run only; no routers changed.")
+            return 0
+        if not args.yes and input("Type DEPLOY to apply the routing change: ") != "DEPLOY":
+            print("Cancelled.")
+            return 1
+        change_id = gateway.deployment.deploy(
+            plans, "reload", validate_applied=gateway.validate_applied
+        )
+        print(f"Gateway configuration activated; verify routing convergence. Change ID: {change_id}")
+        return 0
+    except (ArchiveError, gateway.deployment.fleet.DeployError) as error:
+        raise DeployError(str(error)) from error
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -647,13 +677,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lead", type=int, default=45, help="seconds until the simultaneous apply")
     p.set_defaults(fn=cmd_config)
 
+    p = sub.add_parser("gateway", help="set or clear a fleet-wide preferred gateway")
+    p.add_argument("--inventory", type=Path, default=Path("fleet-inventory.json"))
+    p.add_argument("--pass-file", type=Path, default=dl.DEFAULT_PASS_FILE)
+    preference = p.add_mutually_exclusive_group(required=True)
+    preference.add_argument("--preferred", help="preferred inventory node name")
+    preference.add_argument("--clear", action="store_const", const=None, dest="preferred",
+                            help="remove the managed preference")
+    p.add_argument("--penalty", type=int, default=256, help="Babel metric penalty (1-8192)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+    p.set_defaults(fn=cmd_gateway)
+
     p = sub.add_parser("firmware", help="upgrade firmware, keeping configuration")
     common(p)
     p.add_argument("--version", default="latest")
     p.add_argument("--feed-branch", default="master")
     p.add_argument("--image", type=lambda s: dict([s.split("=", 1)]), action="append",
                    help="DEVICE=PATH prebuilt image instead of building (repeatable)")
-    p.add_argument("--output-dir", type=Path, default=ROOT / "firmware-output")
+    p.add_argument("--output-dir", type=Path, default=dl.DEFAULT_FIRMWARE_OUTPUT)
     p.add_argument("--imagebuilder-dir", type=Path, default=None)
     p.add_argument("--fixes-dir", type=Path, default=None,
                    help="alternate model fixes directory for images built locally")

@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,10 +32,16 @@ RADIO_RECOVERY_SCRIPT = Path("usr/sbin/picot-radio-recovery")
 RADIO_RECOVERY_CONFIG = Path("etc/config/picot-radio-recovery")
 RADIO_RECOVERY_LINK = Path("etc/rc.d/S99picot-radio-recovery")
 DEFAULT_PASS_FILE = ROOT / ".pass"
+DEFAULT_FIRMWARE_OUTPUT = (
+    Path.home() / ".local" / "share" / "libremesh-deploy" / "firmware-output"
+    if os.environ.get("WSL_DISTRO_NAME") else ROOT / "firmware-output"
+)
 VLAN_SCRIPT = ROOT / "apply-libremesh-vlans.sh"
 VLAN_RECOVERY_SCRIPT = ROOT / "picot-vlan-recovery"
 AUTOWAN_SCRIPT = ROOT / "picot-autowan"
 AUTOWAN_INIT = ROOT / "picot-autowan.init"
+AUTOWAN_GUARD_INIT = ROOT / "picot-autowan-guard.init"
+AUTOWAN_PACKAGES = ("watchping", "babeld-auto-gw-mode", "flock", "coreutils-timeout")
 USER_AGENT = "libremesh-deploy/1.0"
 DEVICES = {
     "redmi-ax6000-ubootmod": {
@@ -471,6 +476,10 @@ def build_image(args: argparse.Namespace) -> Path | None:
         + selector_package_changes(version, package_sources)
         + list(lime_config.get("flavors", {}).get("default", []))
     )
+    for package in AUTOWAN_PACKAGES:
+        if f"-{package}" in asu_packages + lime_packages:
+            raise DeployError(f"Auto-WAN requires package {package}; it cannot be removed")
+    asu_packages = unique(asu_packages + list(AUTOWAN_PACKAGES))
 
     target = device["target"]
     arch = profile_index.get("arch_packages")
@@ -500,10 +509,6 @@ def build_image(args: argparse.Namespace) -> Path | None:
         if len(custom_defaults) > 256_000:
             raise DeployError("UCI-defaults file is larger than 256 KB")
 
-    local_build = bool(args.inject_pass or args.uci_defaults or fix_files)
-    if local_build and getattr(args, "image_type", "sysupgrade") != "sysupgrade":
-        raise DeployError("Local builds with credentials, defaults or model fixes support sysupgrade images only")
-
     if args.dry_run:
         print(f"Selector stable release: {version}")
         print(f"Device: {args.device} ({target}/{device['profile']})")
@@ -517,10 +522,8 @@ def build_image(args: argparse.Namespace) -> Path | None:
             print(f"  /{relative.as_posix()}")
         if radio_recovery:
             print(f"  /{RADIO_RECOVERY_LINK} -> ../init.d/picot-radio-recovery")
-        if local_build:
-            print("Build method: local ImageBuilder; custom files are not sent to ASU.")
-        else:
-            print("Build method: Firmware Selector ASU.")
+        print("Auto-WAN: included and enabled by default.")
+        print("Build method: local ImageBuilder; custom files are not sent to ASU.")
         if args.inject_pass:
             values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
             wifi_keys_from_pass(values)
@@ -535,121 +538,29 @@ def build_image(args: argparse.Namespace) -> Path | None:
         print("Dry run: no image build was requested.")
         return None
 
-    if local_build:
-        main_key = mesh_key = hostname = admin_password_hash = ""
-        if args.inject_pass:
-            values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
-            main_key, mesh_key = wifi_keys_from_pass(values)
-            hostname = ap_hostname_from_pass(values)
-            admin_password = openwrt_admin_password_from_pass(values)
-            admin_password_hash = (
-                hash_openwrt_admin_password(admin_password) if admin_password else ""
-            )
-        return build_local_image(
-            args=args,
-            config=config,
-            device=device,
-            version=version,
-            packages=asu_packages + lime_packages,
-            repositories=request["repositories"],
-            main_key=main_key,
-            mesh_key=mesh_key,
-            hostname=hostname,
-            admin_password_hash=admin_password_hash,
-            fix_files=fix_files,
-            custom_defaults=custom_defaults,
+    main_key = mesh_key = hostname = admin_password_hash = ""
+    if args.inject_pass:
+        values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
+        main_key, mesh_key = wifi_keys_from_pass(values)
+        hostname = ap_hostname_from_pass(values)
+        admin_password = openwrt_admin_password_from_pass(values)
+        admin_password_hash = (
+            hash_openwrt_admin_password(admin_password) if admin_password else ""
         )
-
-    url = f"{config['asu_url']}/api/v1/build"
-    print(f"Selector stable release: {version}")
-    print(f"Device: {args.device} ({target}/{device['profile']})")
-    print(f"LibreMesh feed: {args.feed_branch}")
-    print(f"Extra packages: {' '.join(read_extra_packages(args)) or '(none)'}")
-    print("Requesting a custom image from the Firmware Selector ASU service...")
-    status, response = http_json(url, request, timeout=120)
-    deadline = time.monotonic() + args.build_timeout
-    while status == 202:
-        request_hash = response.get("request_hash")
-        if not request_hash:
-            raise DeployError(f"ASU queued a build without a request hash: {response}")
-        print(
-            f"Build queued ({response.get('imagebuilder_status', 'waiting')}); "
-            f"checking again in 10 seconds."
-        )
-        if time.monotonic() >= deadline:
-            raise DeployError("Timed out waiting for the Selector build")
-        time.sleep(10)
-        status, response = http_json(
-            f"{config['asu_url']}/api/v1/build/{urllib.parse.quote(request_hash)}",
-            timeout=120,
-        )
-    if status != 200:
-        detail = response.get("detail") or response.get("stderr") or response
-        raise DeployError(f"ASU build failed (HTTP {status}): {str(detail)[:2500]}")
-
-    images = response.get("images", [])
-    image_type = getattr(args, "image_type", "sysupgrade")
-    candidates = [image for image in images if image.get("type") == image_type]
-    if image_type != "sysupgrade" and len(candidates) > 1:
-        candidates = [i for i in candidates if "squashfs" in i.get("name", "")] or candidates
-    if len(candidates) != 1:
-        offered = ", ".join(f"{i.get('type')}:{i.get('name')}" for i in images)
-        raise DeployError(
-            f"ASU returned {len(candidates)} '{image_type}' images; expected exactly one. "
-            f"Offered: {offered}"
-        )
-    image = candidates[0]
-    image_name = image.get("name", "")
-    expected_hash = image.get("sha256", "")
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", image_name) or not re.fullmatch(
-        r"[0-9a-fA-F]{64}", expected_hash
-    ):
-        raise DeployError("ASU returned an invalid image name or SHA-256 checksum")
-    bin_dir = str(response.get("bin_dir", "")).strip("/")
-    if not bin_dir or ".." in bin_dir.split("/"):
-        raise DeployError("ASU returned an invalid image directory")
-    image_url = (
-        f"{config['asu_url']}/store/{urllib.parse.quote(bin_dir, safe='/')}/"
-        f"{urllib.parse.quote(image_name)}"
+    return build_local_image(
+        args=args,
+        config=config,
+        device=device,
+        version=version,
+        packages=asu_packages + lime_packages,
+        repositories=request["repositories"],
+        main_key=main_key,
+        mesh_key=mesh_key,
+        hostname=hostname,
+        admin_password_hash=admin_password_hash,
+        fix_files=fix_files,
+        custom_defaults=custom_defaults,
     )
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    output = args.output_dir / image_name
-    temporary = output.with_suffix(output.suffix + ".part")
-    print(f"Downloading {image_name}...")
-    request_obj = urllib.request.Request(image_url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request_obj, timeout=180) as source, temporary.open("wb") as target_file:
-            shutil.copyfileobj(source, target_file)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        temporary.unlink(missing_ok=True)
-        raise DeployError(f"Could not download custom firmware: {error}") from error
-    actual_hash = hashlib.sha256(temporary.read_bytes()).hexdigest()
-    if actual_hash.lower() != expected_hash.lower():
-        temporary.unlink(missing_ok=True)
-        raise DeployError(
-            f"Image checksum mismatch: expected {expected_hash}, received {actual_hash}"
-        )
-    temporary.replace(output)
-    metadata = {
-        "device": args.device,
-        "board": device["board"],
-        "profile": device["profile"],
-        "target": target,
-        "openwrt_version": version,
-        "libremesh_feed": args.feed_branch,
-        "extra_packages": read_extra_packages(args),
-        "image": image_name,
-        "sha256": actual_hash,
-        "asu_url": config["asu_url"],
-    }
-    (args.output_dir / f"{image_name}.build.json").write_text(
-        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
-    )
-    print(f"Verified image: {output}")
-    print(f"SHA-256: {actual_hash}")
-    return output
-
 
 def create_failsafe_archive(failsafe_dir: Path) -> Path:
     config_dir = failsafe_dir.expanduser().resolve() / "etc" / "config"
@@ -1126,8 +1037,15 @@ def build_local_image(
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     fix_metadata = []
-    with tempfile.TemporaryDirectory(prefix="libremesh-image-files-") as files_dir:
-        overlay = Path(files_dir)
+    target_name, subtarget = device["target"].split("/", 1)
+    image_dir = builder / "bin" / "targets" / target_name / subtarget
+    before_build = {
+        path.name: (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in image_dir.iterdir() if path.is_file()
+    } if image_dir.is_dir() else {}
+    with tempfile.TemporaryDirectory(prefix="libremesh-image-build-") as build_dir:
+        overlay = Path(build_dir) / "files"
+        overlay.mkdir()
         for source, relative in fix_files:
             destination = overlay / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1156,6 +1074,27 @@ def build_local_image(
             destination.write_text(content, encoding="utf-8")
             destination.chmod(0o700)
 
+        for source, relative in (
+            (AUTOWAN_SCRIPT, "usr/sbin/picot-autowan"),
+            (AUTOWAN_INIT, "etc/init.d/picot-autowan"),
+            (AUTOWAN_GUARD_INIT, "etc/init.d/picot-autowan-guard"),
+        ):
+            if not source.is_file():
+                raise DeployError(f"Missing file: {source}")
+            write_generated(relative, source.read_text(encoding="utf-8"))
+            (overlay / relative).chmod(0o755)
+        write_generated("etc/config/picot-autowan", "config autowan 'settings'\n\toption enabled '1'\n")
+        (overlay / "etc/config/picot-autowan").chmod(0o644)
+        autowan_link = overlay / "etc/rc.d/S95picot-autowan"
+        if autowan_link.exists() or autowan_link.is_symlink():
+            raise DeployError("Model fix conflicts with generated image file: /etc/rc.d/S95picot-autowan")
+        autowan_link.parent.mkdir(parents=True, exist_ok=True)
+        autowan_link.symlink_to("../init.d/picot-autowan")
+        guard_link = overlay / "etc/rc.d/S94picot-autowan-guard"
+        if guard_link.exists() or guard_link.is_symlink():
+            raise DeployError("Model fix conflicts with generated image file: /etc/rc.d/S94picot-autowan-guard")
+        guard_link.symlink_to("../init.d/picot-autowan-guard")
+
         if args.inject_pass:
             write_generated(
                 "etc/uci-defaults/90zz-lime-wifi",
@@ -1173,8 +1112,44 @@ def build_local_image(
             "image",
             f"PROFILE={device['profile']}",
             f"PACKAGES={' '.join(unique(packages))}",
-            f"FILES={files_dir}",
+            f"FILES={overlay}",
         ]
+        env = os.environ.copy()
+        # ImageBuilder splits PATH on whitespace before invoking find -execdir.
+        env["PATH"] = os.pathsep.join(
+            item for item in env.get("PATH", "").split(os.pathsep)
+            if os.path.isabs(item) and not re.search(r"\s", item)
+        )
+        if not env["PATH"]:
+            raise DeployError("No safe ImageBuilder PATH entries remain")
+        builder_makefile = builder / "Makefile"
+        if builder_makefile.is_file() and "awk -F= '{print $$2; exit}'" in builder_makefile.read_text(encoding="utf-8"):
+            # Some ImageBuilders include the next APK tag in an ABI suffix.
+            # Run their prerequisite checks before injecting the make override:
+            # the checks invoke isolated make processes of their own.
+            try:
+                prereq = subprocess.run(
+                    ["make", "-j2", "staging_dir/host/.prereq-build"],
+                    cwd=builder, capture_output=True, text=True,
+                    timeout=args.build_timeout, check=False, env=env,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise DeployError("Local ImageBuilder prerequisite check timed out") from error
+            if prereq.returncode:
+                raise DeployError(
+                    "Local ImageBuilder prerequisite check failed: "
+                    + (prereq.stdout + "\n" + prereq.stderr).strip()[-3000:]
+                )
+            abi_fix = Path(build_dir) / "abi-fix.mk"
+            abi_fix.write_text(
+                "override define GetABISuffix\n"
+                "$(shell $(APK) query --fields tags --match provides $(1) | "
+                "awk '{for (i=1; i<=NF; i++) if ($$i ~ /^openwrt:abiversion=/) "
+                "{sub(/^openwrt:abiversion=/, \"\", $$i); print $$i; exit}}')\n"
+                "endef\n",
+                encoding="utf-8",
+            )
+            env["MAKEFILES"] = " ".join(filter(None, (env.get("MAKEFILES", ""), str(abi_fix))))
         print("Building locally with the matching OpenWrt ImageBuilder.")
         print("Custom image files stay local; do not share sensitive images.")
         if args.inject_pass:
@@ -1189,6 +1164,7 @@ def build_local_image(
                 text=True,
                 timeout=args.build_timeout,
                 check=False,
+                env=env,
             )
         except subprocess.TimeoutExpired as error:
             raise DeployError("Local ImageBuilder timed out") from error
@@ -1202,25 +1178,69 @@ def build_local_image(
                 + details.strip()[-3000:]
             )
 
-    target_name, subtarget = device["target"].split("/", 1)
-    image_dir = builder / "bin" / "targets" / target_name / subtarget
-    candidates = sorted(
-        path
-        for path in image_dir.glob(f"*{device['profile']}*sysupgrade.*")
-        if path.suffix in (".bin", ".itb")
-    )
+    image_type = getattr(args, "image_type", "sysupgrade")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", image_type):
+        raise DeployError(f"Invalid image type: {image_type!r}")
+    manifest_names = None
+    available_types = set()
+    manifest_path = image_dir / "profiles.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            images = manifest["profiles"][device["profile"]]["images"]
+            if not isinstance(images, list):
+                raise ValueError("images is not a list")
+            available_types = {
+                item["type"] for item in images
+                if isinstance(item, dict) and isinstance(item.get("type"), str)
+            }
+            manifest_names = {
+                item["name"] for item in images
+                if isinstance(item, dict) and item.get("type") == image_type
+                and isinstance(item.get("name"), str)
+                and re.fullmatch(r"[A-Za-z0-9._+-]+", item["name"])
+            }
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise DeployError(f"Invalid ImageBuilder profile metadata: {manifest_path}") from error
+    candidates = []
+    if image_dir.is_dir():
+        for path in image_dir.iterdir():
+            if not path.is_file():
+                continue
+            if (path.stat().st_mtime_ns, path.stat().st_size) == before_build.get(path.name):
+                continue
+            if manifest_names is not None:
+                if path.name in manifest_names:
+                    candidates.append(path)
+            elif (device["profile"] in path.name
+                  and re.search(rf"-{re.escape(image_type)}(?:[-.]|$)", path.name)
+                  and re.search(r"\.(?:bin|itb|img|img\.gz|tar|tar\.gz|ubi)$", path.name)):
+                candidates.append(path)
+    if image_type != "sysupgrade" and len(candidates) > 1:
+        candidates = [path for path in candidates if "squashfs" in path.name] or candidates
     if len(candidates) != 1:
         raise DeployError(
-            f"Expected one local sysupgrade image for {device['profile']}, "
+            f"Expected one newly built local {image_type} image for {device['profile']}, "
             f"found {len(candidates)} in {image_dir}"
+            + (f"; built types: {', '.join(sorted(available_types))}" if available_types else "")
         )
     image_name = candidates[0].name
-    suffix = candidates[0].suffix
+    suffix = next(
+        (ending for ending in (".img.gz", ".tar.gz") if image_name.endswith(ending)),
+        candidates[0].suffix,
+    )
     label = "with-pass" if args.inject_pass else "custom"
     output = output_dir / f"{image_name.removesuffix(suffix)}-{label}{suffix}"
     temporary = output.with_suffix(output.suffix + ".part")
     shutil.copyfile(candidates[0], temporary)
-    temporary.chmod(0o600)
+    try:
+        temporary.chmod(0o600)
+    except OSError as error:
+        temporary.unlink(missing_ok=True)
+        raise DeployError(
+            "Cannot protect the image with owner-only permissions; "
+            "choose --output-dir on a filesystem that supports chmod"
+        ) from error
     temporary.replace(output)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     metadata = {
@@ -1235,6 +1255,8 @@ def build_local_image(
         "sha256": digest,
         "build_method": "local ImageBuilder",
         "credentials_embedded": bool(args.inject_pass),
+        "autowan_enabled_by_default": True,
+        "image_type": image_type,
         "model_fixes": fix_metadata,
         "custom_defaults_sha256": (
             hashlib.sha256(custom_defaults.encode("utf-8")).hexdigest()
@@ -1699,6 +1721,21 @@ def push_local_packages(args: argparse.Namespace) -> None:
     print(f"Pushed and attempted installation of {len(packages)} local package(s).")
 
 
+def autowan_online_package_command() -> str:
+    return (
+        "if command -v watchping >/dev/null 2>&1 && "
+        "command -v flock >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && "
+        "test -x /etc/watchping/wan-ok.d/babeld-gw && "
+        "test -x /etc/watchping/wan-fail.d/babeld-gw; then "
+        "echo 'Gateway health-check hooks already installed.'; "
+        "elif command -v apk >/dev/null 2>&1; then "
+        "apk update; apk add -- babeld-auto-gw-mode watchping flock coreutils-timeout; "
+        "elif command -v opkg >/dev/null 2>&1; then "
+        "opkg update; opkg install babeld-auto-gw-mode watchping flock coreutils-timeout; "
+        "else echo 'ERROR: neither apk nor opkg is available' >&2; exit 1; fi; "
+    )
+
+
 def manage_autowan(args: argparse.Namespace) -> None:
     device = resolve_device(args.device, None)
     check_remote_board(args.host, device)
@@ -1717,16 +1754,20 @@ def manage_autowan(args: argparse.Namespace) -> None:
             args.host,
             "set -eu; test -x /usr/sbin/picot-autowan; "
             "/usr/sbin/picot-autowan configure disable; "
-            "/etc/init.d/picot-autowan stop || true; "
-            "/etc/init.d/picot-autowan disable || true; "
+            "/etc/init.d/picot-autowan stop; "
+            "/etc/init.d/picot-autowan disable; "
             "/usr/sbin/picot-autowan demote-all",
         )
         print("Automatic WAN detection disabled; promoted ports returned to the LAN bridge.")
         return
-    for path in (AUTOWAN_SCRIPT, AUTOWAN_INIT):
+    for path in (AUTOWAN_SCRIPT, AUTOWAN_INIT, AUTOWAN_GUARD_INIT):
         if not path.is_file():
             raise DeployError(f"Missing file: {path}")
-    for path, remote in ((AUTOWAN_SCRIPT, "/tmp/picot-autowan"), (AUTOWAN_INIT, "/tmp/picot-autowan.init")):
+    for path, remote in (
+        (AUTOWAN_SCRIPT, "/tmp/picot-autowan"),
+        (AUTOWAN_INIT, "/tmp/picot-autowan.init"),
+        (AUTOWAN_GUARD_INIT, "/tmp/picot-autowan-guard.init"),
+    ):
         run_command([
             *SCP_CMD,
             str(path), f"{args.host}:{remote}",
@@ -1780,7 +1821,7 @@ def manage_autowan(args: argparse.Namespace) -> None:
     online_packages = (
         "echo 'Local packages staged; online package download skipped.'; "
         if args.local_packages
-        else "(opkg update && opkg install babeld-auto-gw-mode watchping) || true; "
+        else autowan_online_package_command()
     )
     cleanup_local = (
         "rm -rf /tmp/picot-autowan-packages; "
@@ -1789,20 +1830,24 @@ def manage_autowan(args: argparse.Namespace) -> None:
     )
     remote_command = "".join((
         "set -eu; ",
-        "cp /tmp/picot-autowan /usr/sbin/picot-autowan; ",
+        "tr -d '\\015' < /tmp/picot-autowan > /usr/sbin/picot-autowan; ",
         "chmod 755 /usr/sbin/picot-autowan; ",
-        "cp /tmp/picot-autowan.init /etc/init.d/picot-autowan; ",
+        "tr -d '\\015' < /tmp/picot-autowan.init > /etc/init.d/picot-autowan; ",
         "chmod 755 /etc/init.d/picot-autowan; ",
-        "rm -f /tmp/picot-autowan /tmp/picot-autowan.init; ",
+        "tr -d '\\015' < /tmp/picot-autowan-guard.init > /etc/init.d/picot-autowan-guard; ",
+        "chmod 755 /etc/init.d/picot-autowan-guard; ",
+        "rm -f /tmp/picot-autowan /tmp/picot-autowan.init /tmp/picot-autowan-guard.init; ",
         package_commands,
         online_packages,
         "/usr/sbin/picot-autowan check; ",
         "/usr/sbin/picot-autowan configure enable; ",
-        "for p in /usr/sbin/picot-autowan /etc/init.d/picot-autowan "
+        "for p in /usr/sbin/picot-autowan /etc/init.d/picot-autowan /etc/init.d/picot-autowan-guard "
         "/etc/config/picot-autowan; do "
         "grep -qxF \"$p\" /etc/sysupgrade.conf 2>/dev/null || "
         "echo \"$p\" >> /etc/sysupgrade.conf; done; ",
         cleanup_local,
+        "/etc/init.d/picot-autowan-guard enable; ",
+        "/etc/init.d/picot-autowan-guard restart; ",
         "/etc/init.d/picot-autowan enable; ",
         "/etc/init.d/picot-autowan restart",
     ))
@@ -1992,14 +2037,14 @@ def add_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--image-type",
         default="sysupgrade",
-        help="ASU image type to download (default sysupgrade; x86 emulator "
+        help="Local image type to select (default sysupgrade; x86 emulator "
         "builds use 'combined')",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=ROOT / "firmware-output",
-        help="Directory for verified image and build metadata",
+        default=DEFAULT_FIRMWARE_OUTPUT,
+        help="Directory for image and build metadata (on WSL, defaults to the Linux home directory)",
     )
     parser.add_argument(
         "--uci-defaults",
@@ -2009,7 +2054,7 @@ def add_build_options(parser: argparse.ArgumentParser) -> None:
         "--build-timeout",
         type=int,
         default=3600,
-        help="Maximum wait for a queued Selector build in seconds",
+        help="Maximum local image build time in seconds",
     )
     parser.add_argument(
         "--dry-run",

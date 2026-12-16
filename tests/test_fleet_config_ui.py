@@ -63,6 +63,52 @@ class WebTests(unittest.TestCase):
             urllib.request.urlopen(request)
         self.assertEqual(error.exception.code, 403)
 
+    def test_gateway_preference_requires_dry_run_and_confirmation(self):
+        node = ui.deployment.fleet.Node({"name": "primary", "host": "root@192.0.2.1",
+                                         "mesh_ip": "192.0.2.1"})
+        plan = ui.deployment.NodePlan(node, ())
+        payload = {"inventory": "", "discover": True, "seed": "root@192.0.2.1",
+                   "target_mode": "all", "targets": "", "preferred": "primary",
+                   "clear": False, "penalty": "256"}
+        with patch.object(ui.deployment.fleet, "load_passwords"), \
+             patch.object(ui, "resolve_nodes", return_value=([node], [])), \
+             patch.object(ui, "verify_target_boards"), \
+             patch.object(ui.gateway_preference, "prepare",
+                          return_value=([plan], {"primary": "board"}, {"primary": "primary"})), \
+             patch.object(ui.gateway_preference, "planned_action", return_value="allow"), \
+             patch.object(ui.deployment, "deploy", return_value="web-gateway") as deploy:
+            with self.post("gateway-check", payload) as response:
+                result = json.load(response)
+            deploy.assert_not_called()
+            with self.assertRaises(urllib.error.HTTPError):
+                self.post("deploy", {"plan_id": result["plan_id"], "confirmation": "yes"})
+            with self.post("deploy", {"plan_id": result["plan_id"], "confirmation": "DEPLOY"}) as response:
+                self.assertEqual(json.load(response)["change_id"], "web-gateway")
+            self.assertEqual(deploy.call_args.args[1], "reload")
+            self.assertIs(deploy.call_args.kwargs["validate_applied"], ui.gateway_preference.validate_applied)
+
+    def test_gateway_preference_rejects_partial_or_unverified_fleet(self):
+        payload = {"inventory": "", "discover": True, "seed": "root@192.0.2.1",
+                   "target_mode": "nodes", "targets": "a", "preferred": "a",
+                   "clear": False, "penalty": "256"}
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.post("gateway-check", payload)
+        self.assertIn("Select all nodes", error.exception.read().decode())
+        payload.update(target_mode="all", targets="")
+        excluded = [{"source": "discovered", "name": "unknown", "status": "unavailable"}]
+        with patch.object(ui.deployment.fleet, "load_passwords"), \
+             patch.object(ui, "resolve_nodes", return_value=([], excluded)):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.post("gateway-check", payload)
+        self.assertIn("Unverified discovered candidates", error.exception.read().decode())
+
+    def test_gateway_removal_must_be_explicit(self):
+        payload = {"target_mode": "all", "targets": "", "preferred": "",
+                   "clear": False, "penalty": "256"}
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.post("gateway-check", payload)
+        self.assertIn("Invalid gateway preference", error.exception.read().decode())
+
     def test_new_executable_appears_with_permissions(self):
         original = base64.b64encode(archive([])).decode()
         edited = base64.b64encode(archive([

@@ -246,8 +246,11 @@ class VM:
              "-b", str(self.base_image), str(self.disk), "1G"],
             check=True,
         )
+        acceleration = (["-enable-kvm", "-cpu", "host"]
+                        if os.access("/dev/kvm", os.R_OK | os.W_OK)
+                        else ["-accel", "tcg", "-cpu", "max"])
         args = [
-            "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-M", "pc",
+            "qemu-system-x86_64", *acceleration, "-M", "pc",
             "-m", str(self.memory), "-smp", "1", "-display", "none",
             "-drive", f"file={self.disk},if=virtio,format=qcow2",
             "-serial", f"unix:{self.serial_path},server=on,wait=off",

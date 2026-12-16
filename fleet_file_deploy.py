@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -337,7 +338,8 @@ def _recover(nodes: list, change_id: str) -> list[str]:
     return errors
 
 
-def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 600) -> str:
+def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 600,
+           validate_applied: Callable[[NodePlan], None] | None = None) -> str:
     if mode not in ("none", "reload"):
         raise ArchiveError("Invalid activation mode")
     if not 30 <= lead <= 600 or not 240 <= window <= 3600:
@@ -389,6 +391,13 @@ def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 60
             time.sleep(10)
         else:
             raise ArchiveError("Fleet did not become healthy before the rollback deadline")
+        if validate_applied is not None:
+            for plan in plans:
+                for node in nodes:
+                    _call(node, f"{HELPER} extend {change_id} 600")
+                validate_applied(plan)
+            if not all(fleet.parallel(nodes, lambda node: _health(node, nodes)).values()):
+                raise ArchiveError("Fleet health failed after activation validation")
         for node in nodes:
             _call(node, f"{HELPER} extend {change_id} 600")
         failures = []

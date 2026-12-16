@@ -27,11 +27,59 @@ it on a device with a configuration rollback available.
 5. Test changes on one isolated/pilot node before rolling them across the
    mesh.
 
+## Running from Windows with WSL
+
+The supported Windows workflow runs the Linux tools in WSL 2; native Windows
+Python does not provide several required Unix permission and locking semantics.
+Install a WSL distribution with Python 3, Git, OpenSSH and `tar`. ImageBuilder
+and emulator workflows also require their documented Linux build and QEMU
+dependencies.
+
+Use a checkout in the WSL Linux filesystem (for example `~/autoadvancedlimeconfig`),
+not a Windows drive mounted under `/mnt/c`. Windows-mounted files can report
+permissive or inaccurate Unix permissions, including for `.pass` and executable
+model fixes. Clone the repository inside WSL and configure credentials there
+separately; do not copy private files or keys without checking their permissions.
+WSL has its own SSH configuration, keys and `known_hosts`: verify each router's
+host key and confirm non-interactive SSH works from WSL before deploying.
+
+From PowerShell, navigate to the WSL checkout via its
+`\\wsl.localhost\<distribution>\home\<user>\autoadvancedlimeconfig` path, then:
+
+```powershell
+$env:PICOT_WSL_DISTRIBUTION = "Debian"  # omit to use the default distribution
+.\wsl-run.ps1 deploy --help
+.\wsl-run.ps1 fleet --help
+.\wsl-run.ps1 emulator --help
+```
+
+The launcher passes arguments to Python in WSL and returns its exit code.
+Paths supplied to the tools must be Linux paths visible in WSL; for example,
+use `./inventories/aruba.json` in the WSL checkout rather than a Windows drive
+path. It does not configure SSH, install packages, copy credentials, or change
+router settings by itself. Alternatively, open a WSL terminal and run the
+documented `python3` commands directly from the WSL checkout.
+
+Run `.\wsl-run.ps1 ui` to start the fleet interface, then open the printed
+localhost URL in a Windows browser if WSL cannot launch a browser itself.
+Keep that URL private; it contains the session access token. Stop the
+interface with Ctrl+C.
+
+To run the local checks in WSL:
+
+```sh
+python3 -m unittest discover -s tests
+python3 emulator/test_package_offline.py
+```
+
+Hardware operation and failover still require validation on a pilot mesh.
+
 ## What is in this directory
 
 | File or directory | Purpose |
 |---|---|
-| `deploy-libremesh.py` | Requests Selector/ASU images, verifies SHA-256, checks device board identity, stages rollback files, tests image compatibility, and optionally starts sysupgrade. |
+| `deploy-libremesh.py` | Builds images locally, records SHA-256, checks device board identity, stages rollback files, tests image compatibility, and optionally starts sysupgrade. |
+| `wsl-run.ps1` | Windows PowerShell launcher for the Python tools in WSL. |
 | `fleet-libremesh.py` | Experimental controller for firmware and coordinated configuration changes on multiple nodes. |
 | `fleet-config-ui.py`, `fleet_archive.py` | Local backup comparison, per-node dry run, and experimental staged fleet deployment. |
 | `picot-config-sync`, `picot-config-recovery` | On-node configuration staging, timed rollback, and boot recovery helpers installed by the fleet controller. |
@@ -306,6 +354,49 @@ on that main network.
 Goal: plug an Internet-connected cable into **any** Ethernet port of **any**
 node and have it become the WAN uplink. Several nodes may each have an uplink.
 
+New images built by this project include `picot-autowan` and enable it at boot.
+This does not change devices already installed: upgrade or install the service
+separately. Pilot with independent recovery access and verify real gateway
+failover before relying on it.
+
+**Safety limitation:** An independent recovery watchdog is under development
+but has not been validated end to end. A stuck process or lost SSH connection
+may therefore require serial or other independent recovery; the fleet
+configuration rollback does not protect later Auto-WAN actions.
+
+Before probing a port, Auto-WAN requires a reachable peer identified in
+LibreMesh shared state, a live watchdog, and the `flock` and `timeout`
+commands needed for recovery. If these are unavailable, it postpones the probe
+and retries, including on standalone nodes.
+
+The experimental watchdog is intended to disable Auto-WAN and restore the port
+after three minutes of mesh isolation. It must not be assumed to protect the
+current firmware until real recovery and reboot tests pass.
+
+### Preferred gateway
+
+The fleet UI's **Preferred Internet gateway** section accepts a node name and
+provides a dry run before confirmation. In the CLI, using a complete inventory:
+
+```sh
+python3 fleet-libremesh.py gateway --inventory fleet-inventory.json \
+  --preferred PICOT-ap-0e9f34 --dry-run
+python3 fleet-libremesh.py gateway --inventory fleet-inventory.json \
+  --preferred PICOT-ap-0e9f34
+```
+
+The default penalty is 256 and can be changed with `--penalty` (1–8192).
+The selected node advertises its IPv4 and IPv6 defaults at metric 0 and other
+selected nodes advertise theirs with the penalty. Babel still considers mesh path
+quality, and nodes retain healthy local uplinks. All fleet nodes must be
+reachable; otherwise a partial configuration may give an inconsistent bias.
+The deployment uses staged file rollback and verifies Babel's active filter
+before confirmation, but cannot prove Internet connectivity or failover.
+
+To remove the managed preference, use `gateway --clear` in the CLI or select
+**Remove preference** in the UI and run the dry run and deployment again. The
+managed `lime-config` hook preserves the selected bias across regeneration.
+
 ### Does the existing Babel configuration work on the Arubas? Yes.
 
 PICOT0's `lime-defaults`/`lime-autogen` enable **both** protocols on every mesh
@@ -332,9 +423,9 @@ deliberately **not** installed. (`bat0` stays in `gw_mode client`.)
   runs the hooks in `/etc/watchping/wan-ok.d` and `wan-fail.d`.
 - `babeld-auto-gw-mode` uses those hooks: while `wan` has real Internet it
   announces a default route (`proto 7`) to the mesh; when it fails it removes
-  it. Any node with a working uplink thus becomes a gateway automatically,
-  nodes route through the best one, and traffic fails over if it disappears.
-  There is no manual master election.
+  it. In a correctly configured mesh, nodes can route through another
+  advertising gateway when a gateway disappears. Actual failover depends on
+  a working alternate gateway and route convergence and must be tested.
 
 ### What `picot-autowan` adds (only the missing LAN-port piece)
 
@@ -342,13 +433,15 @@ A small daemon (`/usr/sbin/picot-autowan`, procd). The promoted port simply
 **becomes the stock `wan` interface**, so all of the above works unchanged and
 `picot-autowan` never touches routing or gateway modes itself:
 
-1. Watches the physical Ethernet ports in `br-lan` for a link-up event. Ports
-   already cabled when the daemon starts are probed only during the first 5
-   minutes after boot, so it never interrupts your admin session.
+1. Watches the physical Ethernet ports in `br-lan` for a link-up event and
+   rechecks already-connected ports when the daemon starts or its WAN port
+   loses carrier. Probes can temporarily interrupt clients on the port,
+   including an administrator connected through it.
 2. Only acts if the node has no working uplink: no `wan` interface exists
    (Aruba) or the physical `wan` port has no cable (Redmi).
-3. Detaches the port from the bridge for a few seconds and requests DHCP. The
-   offer is rejected if malformed or inside the mesh subnet (another mesh node).
+3. If a known mesh peer is reachable, detaches the port from the bridge for a
+   few seconds and requests DHCP. The offer is rejected if malformed or inside
+   the mesh subnet (another mesh node).
 4. Pings public hosts (`8.8.8.8`, `1.1.1.1`, `9.9.9.9`) through the port. On success it
    sets `network.wan.device` to that port (`proto dhcp`), makes sure `wan` is in
    the firewall `wan` zone, and restarts `watchping`. The original settings are
@@ -363,6 +456,24 @@ python3 deploy-libremesh.py autowan --device aruba,ap-303 --host root@ARUBA_HOST
 ```
 
 `disable` stops the daemon and returns the promoted port to the bridge.
+If SSH is unavailable, use a root serial/console session on the affected node:
+
+```sh
+/usr/sbin/picot-autowan configure disable
+/etc/init.d/picot-autowan stop
+/etc/init.d/picot-autowan disable
+/usr/sbin/picot-autowan demote-all
+/usr/sbin/picot-autowan status
+```
+
+Demotion reloads networking and may disconnect SSH. A disabled setting is
+preserved when the existing `/etc/config/picot-autowan` is preserved on
+upgrade. To re-enable, run `picot-autowan configure enable`, followed by
+`/etc/init.d/picot-autowan enable` and `/etc/init.d/picot-autowan start`.
+An older manual installation may have added the daemon and init script to
+`/etc/sysupgrade.conf`; those saved files can override the new image's copies.
+Check their versions after upgrading such a node, or use the `autowan` install
+command to replace them with the current versions.
 Settings live in `/etc/config/picot-autowan` (`probe_seconds`, `down_seconds`,
 `ping_hosts`, and a space-separated `exclude_ports` to keep a port always LAN;
 e.g. `uci set picot-autowan.settings.exclude_ports='lan1'`). The promoted
@@ -436,9 +547,12 @@ Internet access and package repositories do not.
 
 ### Model-specific offline package bundles
 
-For a full dependency-closed offline deployment, use three separate phases.
-This allows the network connection to change between inventory, download, and
-push operations.
+The experimental offline workflow uses three separate phases so the network
+connection can change between inventory, download, and push operations.
+It currently inventories only `opkg` nodes, not `apk`-based OpenWrt 25.12
+nodes, and its resolver does not fully enforce version constraints or virtual
+dependencies. Do not rely on the generated bundle as dependency-complete
+without independently verifying it against the target package manager.
 
 #### 1. Retrieve the router inventory
 
@@ -567,36 +681,19 @@ published the default route. A reply such as
 
 #### Recovering an existing stale WAN
 
-Run on the affected node:
-
-```sh
-uci -q delete network.wan
-uci -q delete network.wan6
-uci commit network
-/etc/init.d/network reload
-/etc/init.d/picot-autowan restart 2>/dev/null || true
-```
-
-Then plug or replug the Internet Ethernet link and wait for the daemon to
-detect it. To remove stale DHCP state immediately:
-
-```sh
-ip route del default 2>/dev/null || true
-/etc/init.d/network reload
-ubus call network.interface.wan up
-```
-
-Do not run these recovery commands merely to suppress a transient gateway
-outage. Use local console access or a currently reachable mesh address, and
-confirm the uplink cable and upstream DHCP server before clearing the route.
+Inspect the WAN lease, the upstream router, the `watchping` logs and the
+Babel routes first. Do not delete the WAN configuration or default route:
+an upstream outage can be temporary, and deleting them can prevent recovery
+when the connection returns. Use independent recovery access before making
+network changes.
 
 The hardened daemon now:
 
 - rejects DHCP leases in the mesh subnet;
 - validates public reachability with `8.8.8.8`, `1.1.1.1`, and `9.9.9.9`;
-- removes an existing DHCP `wan` configuration that has no public reachability;
-- includes the existing WAN device as a detection candidate;
-- recreates `watchping` and gives it both public ping hosts;
+- leaves existing WAN configuration intact during an outage;
+- probes only Ethernet ports in the LAN bridge;
+- creates `watchping` if it is missing, without replacing existing settings;
 - preserves the original WAN state for demotion;
 - persists itself and its UCI settings through firmware sysupgrade.
 
@@ -637,9 +734,15 @@ not a substitute for a known reachable mesh address.
    substitutions (including the Selector's ath10k changes for Aruba).
 5. Adds the editable packages in `firmware-selector-packages.txt` and any
    command-line packages.
-6. Requests the image from the Selector's ASU build service, or builds locally
-   when private credentials, model fixes or custom defaults are included.
-7. Downloads the sysupgrade image and verifies the returned SHA-256.
+6. Builds locally with ImageBuilder, including Auto-WAN and its boot configuration.
+7. Selects the requested newly built image and records its SHA-256.
+
+All builds require Linux/WSL, GNU `gawk`, `zstd`, `unzip`, `wget`, `file`,
+and a matching ImageBuilder. Custom files and credentials are not sent to the
+Selector's ASU service. The build fails if the requested image type cannot be
+identified uniquely. Not every Selector image type is produced by
+ImageBuilder: for example, the Aruba AP-303 local build does not produce the
+Selector's initramfs `kernel` image.
 
 There was no separate saved Selector parameter file in this directory. The
 three default extras were recovered from a note in `script_config_lime_AP.txt`:
@@ -662,7 +765,8 @@ python3 deploy-libremesh.py build \
   --extra-packages "mwan3 luci-app-mwan3"
 ```
 
-Repeat `--extra-packages` for additional groups. To omit the file's defaults:
+Repeat `--extra-packages` for additional groups. To omit the file's defaults
+(Auto-WAN's required `watchping` and `babeld-auto-gw-mode` remain included):
 
 ```sh
 python3 deploy-libremesh.py build \
@@ -671,7 +775,7 @@ python3 deploy-libremesh.py build \
 ```
 
 Package availability can differ by architecture, release, and LibreMesh feed.
-Review the build result and Selector/ASU error output; a package name being
+Review the ImageBuilder error output; a package name being
 accepted by this script does not prove that the package exists or fits the
 device. In particular, do not add `mwan3` and assume it configures failover:
 the router still needs a compatible package build and a separately designed
@@ -679,8 +783,9 @@ multi-WAN configuration.
 
 ## Build, stage, and deploy examples
 
-Run commands from this directory on a computer with Python 3, OpenSSH `ssh`
-and `scp`, and network access to the Selector and its ASU service.
+Run commands from this directory on a Linux/WSL computer with Python 3, GNU
+`gawk`, OpenSSH `ssh` and `scp`, and network access to the Selector, OpenWrt
+downloads, and LibreMesh package feeds.
 
 ### 1. Review parameters without requesting a build
 
@@ -716,8 +821,12 @@ python3 deploy-libremesh.py build \
 ```
 
 The image and a `.build.json` metadata file are written under
-`firmware-output/`. The version in the example is illustrative; check Selector
-availability before pinning an old release.
+`firmware-output/`, or on WSL under
+`~/.local/share/libremesh-deploy/firmware-output/` on the Linux filesystem.
+Use `--output-dir` to choose another directory that supports owner-only
+permissions; a Windows-mounted directory without WSL metadata may not.
+The version in the example is illustrative; check Selector availability
+before pinning an old release.
 
 #### Per-model fixes
 
@@ -823,8 +932,8 @@ The plain password is not sent to Selector/ASU. This does not enable SSH
 password authentication; deployment continues to use SSH keys.
 
 The resulting sysupgrade image contains the credentials in readable form and
-is written owner-only under `firmware-output/`; do not commit, publish, or
-send it to anyone. The first-boot script sets the PICOT AP hostname template
+is written owner-only to the output directory described above; do not commit,
+publish, or send it to anyone. The first-boot script sets the PICOT AP hostname template
 and Wi-Fi/mesh settings before LibreMesh's `91_lime-config` defaults script
 generates the device config.
 Preserving an existing configuration with `sysupgrade -c` prevents first-boot
@@ -1064,11 +1173,11 @@ Do not bypass it. Check the device model, U-Boot layout, board identifier, and
 selected `--device`. A Redmi AX6000 and Redmi AX6000 U-BootMod image are not
 interchangeable.
 
-### Selector reports a missing package or repository error
+### ImageBuilder reports a missing package or repository error
 
 Run a dry-run, review the package list, remove the optional package, and retry
 the build. The package list is read from the current Selector configuration,
-but ASU build availability and feed contents may change.
+but feed contents may change.
 
 ### Image test fails
 

@@ -41,13 +41,15 @@ state_get() {
 }
 
 state_set() {
-    uci set "$CFG.settings.$1=$2"
+    uci set "$CFG.settings.$1=$2" || return 1
     uci commit "$CFG"
 }
 
 state_clear() {
     for key in "$@"; do
-        uci -q delete "$CFG.settings.$key" || true
+        if uci -q get "$CFG.settings.$key" >/dev/null 2>&1; then
+            uci -q delete "$CFG.settings.$key" || return 1
+        fi
     done
     uci commit "$CFG"
 }
@@ -72,13 +74,209 @@ is_excluded() {
     return 1
 }
 
+mesh_peer_addresses() {
+    hosts_file=$1
+    names=$2
+    local_hostname=$3
+    [ -r "$hosts_file" ] || return 1
+    while read -r address name rest; do
+        [ -n "$name" ] && [ "$name" != "$local_hostname" ] || continue
+        is_ipv4 "$address" || continue
+        for known in $names; do
+            [ "$name" = "$known" ] || continue
+            echo "$address"
+            break
+        done
+    done < "$hosts_file"
+}
+
+reachable_mesh_peers() {
+    local peer_state peer_names local_hostname peers peer found
+    peer_state=$(timeout 10 shared-state get nodes_and_links 2>/dev/null) || return 1
+    peer_names=$(printf '%s' "$peer_state" | jsonfilter -e '@.*.data.hostname' 2>/dev/null) || return 1
+    local_hostname=$(uci -q get 'system.@system[0].hostname') || return 1
+    [ -n "$peer_names" ] && [ -n "$local_hostname" ] || return 1
+    peers=$(mesh_peer_addresses /tmp/hosts/shared-state-dnsmasq_hosts "$peer_names" "$local_hostname") || return 1
+    found=0
+    for peer in $peers; do
+        if timeout 4 ping -c 1 -W 2 "$peer" >/dev/null 2>&1; then
+            printf '%s ' "$peer"
+            found=1
+        fi
+    done
+    [ "$found" = 1 ]
+}
+
+reachable_mesh_peer() {
+    reachable_mesh_peers >/dev/null
+}
+
+monotonic_seconds() {
+    cut -d. -f1 /proc/uptime
+}
+
+guard_ready() {
+    local now heartbeat guard_pid
+    command -v flock >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    now=$(monotonic_seconds) || return 1
+    heartbeat=$(cat "$RUN/guard-heartbeat" 2>/dev/null) || return 1
+    guard_pid=$(cat "$RUN/guard-pid" 2>/dev/null) || return 1
+    case "$now" in ''|*[!0-9]*) return 1 ;; esac
+    case "$heartbeat" in ''|*[!0-9]*) return 1 ;; esac
+    case "$guard_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    kill -0 "$guard_pid" 2>/dev/null || return 1
+    [ "$now" -ge "$heartbeat" ] && [ $((now - heartbeat)) -le 20 ]
+}
+
+guard_arm() {
+    local candidate peers sec zone had_wan orig in_zone
+    candidate=$1
+    peers=$2
+    [ -n "$peers" ] && [ -z "$(state_get guard_armed)" ] || return 1
+    sec=$(bridge_section)
+    zone=$(wan_zone_section) || return 1
+    [ -n "$sec" ] || return 1
+    case " $(uci -q get "$sec.ports" || true) " in *" $candidate "*) ;; *) return 1 ;; esac
+    had_wan=0
+    orig=
+    if uci -q get network.wan >/dev/null 2>&1; then
+        [ "$(uci -q get network.wan.proto)" = dhcp ] || return 1
+        orig=$(uci -q get network.wan.device) || return 1
+        [ -n "$orig" ] || return 1
+        had_wan=1
+    fi
+    in_zone=0
+    case " $(uci -q get "$zone.network" || true) " in *" wan "*) in_zone=1 ;; esac
+    state_set guard_port "$candidate" || return 1
+    state_set guard_peers "$peers" || return 1
+    state_set guard_had_wan "$had_wan" || return 1
+    state_set guard_orig_device "$orig" || return 1
+    state_set guard_wan_in_zone "$in_zone" || return 1
+    state_set guard_armed 1
+}
+
+guard_disarm() {
+    state_clear guard_port guard_peers guard_had_wan guard_orig_device \
+        guard_wan_in_zone guard_force guard_complete guard_probe_address guard_armed
+}
+
+guard_restore() (
+    local candidate had_wan orig in_zone sec zone current promoted probe_address probe_ip addresses
+    mkdir -p "$RUN" || return 1
+    exec 9>"$RUN/recovery.lock" || return 1
+    flock -w 20 9 || { log "ERROR: could not lock recovery"; return 1; }
+    [ "$(state_get guard_armed)" = 1 ] || return 0
+    candidate=$(state_get guard_port)
+    had_wan=$(state_get guard_had_wan)
+    orig=$(state_get guard_orig_device)
+    in_zone=$(state_get guard_wan_in_zone)
+    case "$candidate" in ''|*[!A-Za-z0-9_.-]*) log "ERROR: invalid guarded port"; return 1 ;; esac
+    case "$had_wan:$in_zone" in 0:0|0:1|1:0|1:1) ;; *) log "ERROR: invalid recovery snapshot"; return 1 ;; esac
+    [ "$had_wan" = 0 ] || [ -n "$orig" ] || { log "ERROR: missing original WAN device"; return 1; }
+    sec=$(bridge_section)
+    zone=$(wan_zone_section) || { log "ERROR: missing firewall WAN zone"; return 1; }
+    [ -n "$sec" ] || { log "ERROR: missing LAN bridge"; return 1; }
+    current=$(uci -q get network.wan.device || true)
+    promoted=$(state_get promoted_port)
+    [ -z "$promoted" ] || [ "$promoted" = "$candidate" ] ||
+        { log "ERROR: promoted port changed since the recovery snapshot"; return 1; }
+    if [ "$had_wan" = 1 ]; then
+        [ "$current" = "$orig" ] || [ "$current" = "$candidate" ] ||
+            { log "ERROR: WAN changed since the recovery snapshot"; return 1; }
+        uci set network.wan.device="$orig" || return 1
+    elif uci -q get network.wan >/dev/null 2>&1; then
+        [ "$current" = "$candidate" ] || { [ -z "$current" ] && [ "$promoted" = "$candidate" ]; } ||
+            { log "ERROR: WAN changed since the recovery snapshot"; return 1; }
+        uci -q delete network.wan || return 1
+    fi
+    if [ "$in_zone" = 0 ]; then
+        case " $(uci -q get "$zone.network" || true) " in
+            *" wan "*) uci -q del_list "$zone.network=wan" || return 1 ;;
+        esac
+    fi
+    case " $(uci -q get "$sec.ports" || true) " in
+        *" $candidate "*) ;;
+        *) uci add_list "$sec.ports=$candidate" || return 1 ;;
+    esac
+    uci commit network || { log "ERROR: could not commit restored network"; return 1; }
+    uci commit firewall || { log "ERROR: could not commit restored firewall"; return 1; }
+    reload_services || { log "ERROR: could not reload restored configuration"; return 1; }
+    probe_address=$(state_get guard_probe_address)
+    if [ -n "$probe_address" ]; then
+        probe_ip=${probe_address%%/*}
+        is_ipv4 "$probe_ip" || { log "ERROR: invalid temporary probe address"; return 1; }
+        addresses=$(ip -o -4 addr show dev "$candidate") || return 1
+        if printf '%s\n' "$addresses" | awk '{split($4, a, "/"); print a[1]}' | grep -Fxq "$probe_ip"; then
+            ip addr del "$probe_address" dev "$candidate" || return 1
+        fi
+    fi
+    ip link set dev "$candidate" master br-lan ||
+        { log "ERROR: could not reattach restored port"; return 1; }
+    state_clear promoted_port had_wan orig_device zone_added ||
+        { log "ERROR: could not clear promotion state"; return 1; }
+    guard_disarm || { log "ERROR: could not clear recovery snapshot"; return 1; }
+    rm -f "$RUN"/link.* "$RUN"/down
+    log "$candidate restored to the LAN bridge"
+)
+
+guard_recover() {
+    log "Mesh isolation or failed promotion: disabling Auto-WAN and restoring the port"
+    configure disable || { log "ERROR: could not disable Auto-WAN configuration"; return 1; }
+    timeout 20 /etc/init.d/picot-autowan stop ||
+        { log "ERROR: could not stop Auto-WAN service"; return 1; }
+    timeout 20 /etc/init.d/picot-autowan disable ||
+        { log "ERROR: could not disable Auto-WAN service"; return 1; }
+    guard_restore || { log "ERROR: could not restore guarded port"; return 1; }
+}
+
+guard_tick() {
+    local now peer alive
+    if [ "$(state_get guard_armed)" != 1 ]; then
+        guard_since=
+        return 0
+    fi
+    if [ "$(state_get guard_force)" = 1 ]; then
+        guard_recover
+        return $?
+    fi
+    alive=0
+    for peer in $(state_get guard_peers); do
+        is_ipv4 "$peer" || continue
+        if timeout 4 ping -c 1 -W 2 "$peer" >/dev/null 2>&1; then alive=1; break; fi
+    done
+    if [ "$alive" = 1 ]; then
+        guard_since=
+        return 0
+    fi
+    now=$(monotonic_seconds) || return 1
+    case "$now" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "${guard_since:-}" ] || guard_since=$now
+    if [ $((now - guard_since)) -ge 180 ]; then
+        guard_recover
+        return $?
+    fi
+}
+
+run_guard() {
+    mkdir -p "$RUN" || exit 1
+    printf '%s\n' "$$" > "$RUN/guard-pid.tmp" &&
+        mv "$RUN/guard-pid.tmp" "$RUN/guard-pid" ||
+        { log "ERROR: cannot write guard process ID"; exit 1; }
+    guard_since=
+    while :; do
+        monotonic_seconds > "$RUN/guard-heartbeat.tmp" &&
+            mv "$RUN/guard-heartbeat.tmp" "$RUN/guard-heartbeat" ||
+            log "ERROR: cannot write guard heartbeat"
+        guard_tick || log "ERROR: Auto-WAN recovery failed; retrying"
+        sleep 5
+    done
+}
+
 # Physical Ethernet ports currently bridged into br-lan.
 candidates() {
     sec=$(bridge_section)
-    [ -n "$sec" ] && ports=$(uci -q get "$sec.ports" 2>/dev/null) || ports=""
-    wan_dev=$(uci -q get network.wan.device 2>/dev/null || true)
-    [ -n "$wan_dev" ] && ports="$ports $wan_dev"
-    for port in $ports; do
+    [ -n "$sec" ] || return 0
+    for port in $(uci -q get "$sec.ports" 2>/dev/null); do
         case "$port" in
             ''|bat*|wlan*|*.*|*@*|anygw*) continue ;;
         esac
@@ -104,41 +302,19 @@ carrier() {
 # gateway hooks only follow the interface named "wan", so one uplink per node.
 uplink_free() {
     [ -z "$(state_get promoted_port)" ] || return 1
+    [ "$(state_get guard_armed)" != 1 ] || return 1
     if uci -q get network.wan >/dev/null 2>&1; then
         [ "$(uci -q get network.wan.proto)" = dhcp ] || return 1
         dev=$(uci -q get network.wan.device || true)
         [ -n "$dev" ] || return 1
-        [ "$(carrier "$dev")" = 1 ] || return 0
-        for host in $(opt ping_hosts "8.8.8.8 1.1.1.1 9.9.9.9"); do
-            ping -c 1 -W 3 -I "$dev" "$host" >/dev/null 2>&1 && return 1
-        done
-        return 0
+        [ "$(carrier "$dev")" = 1 ] && return 1
     fi
     return 0
 }
 
-clear_broken_wan() {
-    [ -z "$(state_get promoted_port)" ] || return 0
-    uci -q get network.wan >/dev/null 2>&1 || return 0
-    [ "$(uci -q get network.wan.proto)" = dhcp ] || return 0
-    dev=$(uci -q get network.wan.device || true)
-    [ -n "$dev" ] || return 0
-    uplink_free && return 0
-
-    zone=$(wan_zone_section || true)
-    uci -q delete network.wan
-    if [ -n "$zone" ]; then
-        uci -q del_list "$zone.network=wan" || true
-    fi
-    uci commit network
-    uci commit firewall
-    reload_services
-    log "removed broken WAN configuration (device=$dev; no public ping)"
-}
-
 reload_services() {
-    /etc/init.d/network reload
-    /etc/init.d/firewall reload
+    timeout 30 /etc/init.d/network reload || return 1
+    timeout 30 /etc/init.d/firewall reload
 }
 
 # Probe a port: detach it from the LAN bridge, ask for DHCP, and require a
@@ -151,8 +327,13 @@ probe_port() {
     secs=$(opt probe_seconds 4)
     hosts=$(opt ping_hosts "8.8.8.8 1.1.1.1 9.9.9.9")
 
+    existing=$(ip -o -4 addr show dev "$port") || return 1
+    [ -z "$existing" ] || { log "$port: already has an IPv4 address, treating as LAN"; return 1; }
     ip link set dev "$port" nomaster 2>/dev/null || { rm -f "$lease"; return 1; }
-    ip link set dev "$port" up
+    if ! ip link set dev "$port" up; then
+        ip link set dev "$port" master br-lan || return 2
+        return 1
+    fi
     LEASE_FILE=$lease udhcpc -i "$port" -n -q -f -t "$secs" -T 2 \
         -s /usr/sbin/picot-autowan >/dev/null 2>&1 || true
 
@@ -166,28 +347,32 @@ probe_port() {
         lan_ip=$(uci -q get network.lan.ipaddr || true)
         lan_mask=$(uci -q get network.lan.netmask || true)
         mesh_net=$(ipcalc.sh "$lan_ip" "$lan_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
-        lease_net=$(ipcalc.sh "$lease_ip" "$lease_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
-        if [ -n "$mesh_net" ] && [ "$mesh_net" = "$lease_net" ]; then
+        lease_net=$(ipcalc.sh "$lease_ip" "$lan_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
+        if [ -z "$mesh_net" ] || [ -z "$lease_net" ]; then
+            log "$port: cannot determine mesh subnet, treating as LAN"
+        elif [ "$mesh_net" = "$lease_net" ]; then
             log "$port: DHCP offer is inside the mesh subnet, treating as LAN"
         else
-            ip addr add "$lease_ip/$lease_mask" dev "$port" 2>/dev/null || true
+            state_set guard_probe_address "$lease_ip/$lease_mask" || return 2
+            ip addr add "$lease_ip/$lease_mask" dev "$port" 2>/dev/null || return 2
             for host in $hosts; do
                 is_ipv4 "$host" || continue
-                ip route replace "$host/32" via "$lease_router" dev "$port" 2>/dev/null || continue
+                ip route add "$host/32" via "$lease_router" dev "$port" 2>/dev/null || continue
                 if ping -c 2 -W 3 -I "$port" "$host" >/dev/null 2>&1; then
                     ok=1
                 fi
-                ip route del "$host/32" via "$lease_router" dev "$port" 2>/dev/null || true
+                ip route del "$host/32" via "$lease_router" dev "$port" 2>/dev/null || return 2
                 [ "$ok" = 1 ] && break
             done
-            ip addr flush dev "$port" 2>/dev/null || true
+            ip addr del "$lease_ip/$lease_mask" dev "$port" 2>/dev/null || return 2
+            state_clear guard_probe_address || return 2
         fi
     else
         log "$port: no valid DHCP lease (ip=${lease_ip:-missing}, mask=${lease_mask:-missing}, router=${lease_router:-missing}), treating as LAN"
     fi
 
     if [ "$ok" != 1 ]; then
-        ip link set dev "$port" master br-lan 2>/dev/null || true
+        ip link set dev "$port" master br-lan 2>/dev/null || return 2
         return 1
     fi
     return 0
@@ -199,58 +384,58 @@ promote_port() {
     zone=$(wan_zone_section) || { log "no firewall wan zone; cannot promote $port"; return 1; }
     [ -n "$sec" ] || return 1
 
-    state_set promoted_port "$port"
+    state_set promoted_port "$port" || return 1
     if uci -q get network.wan >/dev/null 2>&1; then
-        state_set had_wan 1
+        state_set had_wan 1 || return 1
         orig=$(uci -q get network.wan.device || true)
-        [ -z "$orig" ] || state_set orig_device "$orig"
+        [ -z "$orig" ] || state_set orig_device "$orig" || return 1
     else
-        state_set had_wan 0
+        state_set had_wan 0 || return 1
     fi
 
-    uci -q del_list "$sec.ports=$port" || true
-    uci set network.wan=interface
-    uci set network.wan.device="$port"
-    uci set network.wan.proto=dhcp
+    uci -q del_list "$sec.ports=$port" || return 1
+    uci set network.wan=interface || return 1
+    uci set network.wan.device="$port" || return 1
+    uci set network.wan.proto=dhcp || return 1
     case " $(uci -q get "$zone.network" || true) " in
         *" wan "*) ;;
-        *) uci add_list "$zone.network=wan"; state_set zone_added 1 ;;
+        *) uci add_list "$zone.network=wan" || return 1; state_set zone_added 1 || return 1 ;;
     esac
-    uci commit network
-    uci commit firewall
-    reload_services
+    uci commit network || return 1
+    uci commit firewall || return 1
+    reload_services || return 1
 
     # LibreMesh creates system.watchping for "wan"; recreate it if it is gone.
     if ! uci -q get system.watchping >/dev/null 2>&1; then
-        uci set system.watchping=watchping
-        uci set system.watchping.interface=wan
-        uci set system.watchping.timeout=2m
-        uci set system.watchping.pinghosts="8.8.8.8 1.1.1.1"
-        uci set system.watchping.pinginterval=20s
-        uci commit system
-    else
-        uci set system.watchping.interface=wan
-        uci set system.watchping.pinghosts="8.8.8.8 1.1.1.1"
-        uci set system.watchping.pinginterval=20s
-        uci set system.watchping.timeout=2m
-        uci commit system
+        uci set system.watchping=watchping || return 1
+        uci set system.watchping.interface=wan || return 1
+        uci set system.watchping.timeout=2m || return 1
+        uci set system.watchping.pinghosts="8.8.8.8 1.1.1.1" || return 1
+        uci set system.watchping.pinginterval=20s || return 1
+        uci commit system || return 1
     fi
-    [ -x /etc/init.d/watchping ] && /etc/init.d/watchping restart
+    [ -x /etc/init.d/watchping ] && timeout 30 /etc/init.d/watchping restart || return 1
+    state_set guard_complete 1 || return 1
     log "$port is now the WAN port (interface wan)"
 }
 
 demote_port() {
+    if [ "$(state_get guard_armed)" = 1 ]; then
+        guard_restore
+        return $?
+    fi
     port=$(state_get promoted_port)
     [ -n "$port" ] || return 0
     sec=$(bridge_section)
     zone=$(wan_zone_section || true)
     orig=$(state_get orig_device)
 
-    if [ "$(state_get had_wan)" = 1 ] && [ -n "$orig" ]; then
-        uci set network.wan.device="$orig"
-    else
-        uci -q delete network.wan || true
-    fi
+    case "$(state_get had_wan)" in
+        1) [ -n "$orig" ] || { log "ERROR: missing original WAN device"; return 1; }
+           uci set network.wan.device="$orig" || return 1 ;;
+        0) uci -q delete network.wan || return 1 ;;
+        *) log "ERROR: missing original WAN state"; return 1 ;;
+    esac
     if [ "$(state_get zone_added)" = 1 ] && [ -n "$zone" ]; then
         uci -q del_list "$zone.network=wan" || true
     fi
@@ -258,10 +443,10 @@ demote_port() {
         uci -q del_list "$sec.ports=$port" || true
         uci add_list "$sec.ports=$port"
     fi
-    state_clear promoted_port had_wan orig_device zone_added
-    uci commit network
-    uci commit firewall
-    reload_services
+    uci commit network || return 1
+    uci commit firewall || return 1
+    reload_services || return 1
+    state_clear promoted_port had_wan orig_device zone_added || return 1
     rm -f "$RUN"/link.* "$RUN"/down
     log "$port returned to the LAN bridge"
 }
@@ -270,12 +455,13 @@ demote_port() {
 reconcile() {
     port=$(state_get promoted_port)
     sec=$(bridge_section)
-    [ -n "$port" ] && [ -n "$sec" ] || return 0
+    [ -n "$port" ] || return 0
+    [ -n "$sec" ] || return 1
     case " $(uci -q get "$sec.ports" || true) " in
         *" $port "*)
-            uci -q del_list "$sec.ports=$port" || true
-            uci commit network
-            reload_services
+            uci -q del_list "$sec.ports=$port" || return 1
+            uci commit network || return 1
+            reload_services || return 1
             log "$port removed from br-lan again (it is the WAN port)"
             ;;
     esac
@@ -284,44 +470,104 @@ reconcile() {
 run_daemon() {
     [ "$(opt enabled 0)" = 1 ] || exit 0
     mkdir -p "$RUN"
+    promoted=$(state_get promoted_port)
+    if [ -n "$promoted" ] && [ "$(state_get guard_armed)" != 1 ]; then
+        log "ERROR: existing promotion has no recovery snapshot; disable and demote it manually"
+        configure disable || log "ERROR: could not disable Auto-WAN"
+        exit 1
+    fi
+    if [ "$(state_get guard_armed)" = 1 ]; then
+        promoted=$(state_get promoted_port)
+        if [ "$(state_get guard_complete)" != 1 ] || [ -z "$promoted" ] ||
+           [ "$(uci -q get network.wan.device || true)" != "$promoted" ]; then
+            log "Interrupted WAN promotion; requesting recovery"
+            state_set guard_force 1 || log "ERROR: could not request recovery"
+            exit 1
+        fi
+    fi
     down_limit=$(opt down_seconds 20)
-    uptime_s=$(cut -d. -f1 /proc/uptime)
-    # Ports already cabled when started by hand may carry the admin session,
-    # so they are only probed at boot or after the link bounces.
-    boot_probe=0
-    [ "$uptime_s" -lt 300 ] && boot_probe=1
-    reconcile
-    clear_broken_wan
+    if ! reconcile; then
+        log "ERROR: could not reconcile the WAN port; requesting recovery"
+        state_set guard_force 1 || log "ERROR: could not request recovery"
+        exit 1
+    fi
+    was_free=0
 
     while :; do
         promoted=$(state_get promoted_port)
         if [ -n "$promoted" ]; then
+            was_free=0
             if [ "$(carrier "$promoted")" = 1 ]; then
                 rm -f "$RUN/down"
             else
                 count=$(cat "$RUN/down" 2>/dev/null || echo 0)
                 count=$((count + 3))
                 echo "$count" > "$RUN/down"
-                [ "$count" -lt "$down_limit" ] || demote_port
+                if [ "$count" -ge "$down_limit" ] && ! demote_port; then
+                    log "ERROR: demotion failed; requesting recovery"
+                    state_set guard_force 1 || log "ERROR: could not request recovery"
+                    exit 1
+                fi
             fi
             sleep 3
             continue
         fi
 
+        if uplink_free; then
+            if [ "$was_free" = 0 ]; then
+                for port in $(candidates); do
+                    echo 0 > "$RUN/link.$port" ||
+                        { log "ERROR: cannot initialize port state"; exit 1; }
+                done
+            fi
+            was_free=1
+        else
+            was_free=0
+        fi
         for port in $(candidates); do
             state="$RUN/link.$port"
             now=$(carrier "$port")
             if [ ! -f "$state" ]; then
-                if [ "$boot_probe" = 1 ]; then echo 0 > "$state"; else echo "$now" > "$state"; fi
+                echo 0 > "$state"
             fi
             before=$(cat "$state")
             echo "$now" > "$state"
             if [ "$now" = 1 ] && [ "$before" != 1 ] && uplink_free; then
+                if ! guard_ready; then
+                    log "$port: recovery guard is unavailable; postponing WAN probe"
+                    echo 0 > "$state"
+                    sleep 30
+                    continue
+                fi
+                if ! peer_list=$(reachable_mesh_peers); then
+                    log "$port: no known reachable mesh peer; postponing WAN probe"
+                    echo 0 > "$state"
+                    sleep 30
+                    continue
+                fi
+                if ! guard_arm "$port" "$peer_list"; then
+                    log "$port: could not arm recovery; postponing WAN probe"
+                    echo 0 > "$state"
+                    sleep 30
+                    continue
+                fi
                 sleep 2
                 log "$port: link up, probing for an Internet uplink"
                 if probe_port "$port"; then
-                    promote_port "$port" || true
+                    if ! promote_port "$port"; then
+                        log "$port: promotion failed; requesting recovery"
+                        state_set guard_force 1 || log "ERROR: could not request recovery"
+                        exit 1
+                    fi
                     break
+                else
+                    result=$?
+                    if [ "$result" = 1 ] && guard_disarm; then
+                        continue
+                    fi
+                    log "$port: probe recovery failed; requesting guarded recovery"
+                    state_set guard_force 1 || log "ERROR: could not request recovery"
+                    exit 1
                 fi
             fi
         done
@@ -353,8 +599,11 @@ show_status() {
 
 check_tools() {
     missing=""
-    for tool in uci ip udhcpc ping ipcalc.sh jsonfilter ifstatus logger watchping; do
+    for tool in uci ip udhcpc ping ipcalc.sh jsonfilter ifstatus logger watchping babeld shared-state flock timeout; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+    done
+    for hook in /etc/init.d/watchping /etc/init.d/picot-autowan-guard /etc/watchping/wan-ok.d/babeld-gw /etc/watchping/wan-fail.d/babeld-gw; do
+        [ -x "$hook" ] || missing="$missing $hook"
     done
     [ -d /sys/class/net/bat0 ] || missing="$missing bat0"
     [ -z "$missing" ] || { echo "ERROR: missing:$missing" >&2; return 1; }
@@ -362,28 +611,29 @@ check_tools() {
 }
 
 configure() {
-    touch "/etc/config/$CFG"
-    uci -q get "$CFG.settings" >/dev/null 2>&1 || uci set "$CFG.settings=autowan"
+    touch "/etc/config/$CFG" || return 1
+    uci -q get "$CFG.settings" >/dev/null 2>&1 || uci set "$CFG.settings=autowan" || return 1
     case "$1" in
         enable)
-            uci set "$CFG.settings.enabled=1"
-            [ -n "$(uci -q get "$CFG.settings.probe_seconds")" ] || uci set "$CFG.settings.probe_seconds=4"
-            [ -n "$(uci -q get "$CFG.settings.down_seconds")" ] || uci set "$CFG.settings.down_seconds=20"
-            [ -n "$(uci -q get "$CFG.settings.ping_hosts")" ] || uci set "$CFG.settings.ping_hosts=8.8.8.8 1.1.1.1 9.9.9.9"
+            uci set "$CFG.settings.enabled=1" || return 1
+            [ -n "$(uci -q get "$CFG.settings.probe_seconds")" ] || uci set "$CFG.settings.probe_seconds=4" || return 1
+            [ -n "$(uci -q get "$CFG.settings.down_seconds")" ] || uci set "$CFG.settings.down_seconds=20" || return 1
+            [ -n "$(uci -q get "$CFG.settings.ping_hosts")" ] || uci set "$CFG.settings.ping_hosts=8.8.8.8 1.1.1.1 9.9.9.9" || return 1
             ;;
-        disable) uci set "$CFG.settings.enabled=0" ;;
+        disable) uci set "$CFG.settings.enabled=0" || return 1 ;;
         *) echo "Usage: $0 configure enable|disable" >&2; exit 2 ;;
     esac
     uci commit "$CFG"
 }
 
 demote_all() {
-    demote_port
+    demote_port || return 1
     echo "The promoted WAN port (if any) is back in the LAN bridge."
 }
 
 case "${1:-}" in
     run) run_daemon ;;
+    guard) run_guard ;;
     status) show_status ;;
     check) check_tools ;;
     configure) configure "${2:-}" ;;
