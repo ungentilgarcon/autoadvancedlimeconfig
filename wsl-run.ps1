@@ -18,7 +18,7 @@ $wslArguments = @()
 if ($env:PICOT_WSL_DISTRIBUTION) {
     $wslArguments += @("--distribution", $env:PICOT_WSL_DISTRIBUTION)
 }
-$wslArguments += @("--cd", $PSScriptRoot, "--exec", "python3", $scripts[$Tool])
+$wslArguments += @("--cd", $PSScriptRoot, "--exec", "python3", "wsl-entry.py", $scripts[$Tool])
 $wslArguments += $ToolArguments
 
 & wsl.exe @wslArguments

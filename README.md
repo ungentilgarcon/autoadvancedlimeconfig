@@ -53,10 +53,12 @@ $env:PICOT_WSL_DISTRIBUTION = "Debian"  # omit to use the default distribution
 .\wsl-run.ps1 emulator --help
 ```
 
-The launcher passes arguments to Python in WSL and returns its exit code.
+The launcher passes arguments to Python in WSL and returns its exit code. When
+`.pass` exists, it uses a private temporary WSL copy for the duration of the
+command and removes that copy on exit. Protect the original file as well.
 Paths supplied to the tools must be Linux paths visible in WSL; for example,
 use `./inventories/aruba.json` in the WSL checkout rather than a Windows drive
-path. It does not configure SSH, install packages, copy credentials, or change
+path. It does not configure SSH, install packages, or change
 router settings by itself. Alternatively, open a WSL terminal and run the
 documented `python3` commands directly from the WSL checkout.
 

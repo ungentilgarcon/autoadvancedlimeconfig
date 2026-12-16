@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -495,6 +496,32 @@ class ModelFixTests(unittest.TestCase):
             )
         self.assertIn("suffix=20201210\n", captured["output"])
         self.assertNotIn("openwrt:section", captured["output"])
+
+
+class WslLauncherTests(unittest.TestCase):
+    def test_password_copy_is_private_and_removed_after_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(ROOT / "wsl-entry.py", root / "wsl-entry.py")
+            (root / ".pass").write_text("TEST=value\n", encoding="utf-8")
+            child = root / "child.py"
+            child.write_text(
+                "import os\nfrom pathlib import Path\n"
+                "p = Path(os.environ['PICOT_PASS_FILE'])\n"
+                "print(p)\nprint(oct(p.stat().st_mode & 0o777))\n"
+                "assert p.read_text() == 'TEST=value\\n'\n",
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment.pop("PICOT_PASS_FILE", None)
+            result = subprocess.run(
+                [sys.executable, str(root / "wsl-entry.py"), str(child)],
+                env=environment, capture_output=True, text=True, check=True,
+            )
+            path, mode = result.stdout.splitlines()
+            self.assertEqual(mode, "0o600")
+            self.assertFalse(Path(path).exists())
+            self.assertTrue((root / ".pass").exists())
 
 
 if __name__ == "__main__":

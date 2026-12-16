@@ -31,7 +31,7 @@ RADIO_RECOVERY_INIT = Path("etc/init.d/picot-radio-recovery")
 RADIO_RECOVERY_SCRIPT = Path("usr/sbin/picot-radio-recovery")
 RADIO_RECOVERY_CONFIG = Path("etc/config/picot-radio-recovery")
 RADIO_RECOVERY_LINK = Path("etc/rc.d/S99picot-radio-recovery")
-DEFAULT_PASS_FILE = ROOT / ".pass"
+DEFAULT_PASS_FILE = Path(os.environ.get("PICOT_PASS_FILE", ROOT / ".pass")).expanduser()
 DEFAULT_FIRMWARE_OUTPUT = (
     Path.home() / ".local" / "share" / "libremesh-deploy" / "firmware-output"
     if os.environ.get("WSL_DISTRO_NAME") else ROOT / "firmware-output"
