@@ -317,6 +317,13 @@ reload_services() {
     timeout 30 /etc/init.d/firewall reload
 }
 
+restart_watchping() {
+    local sections count
+    sections=$(uci -q show system) || return 1
+    count=$(printf '%s\n' "$sections" | grep -c '=watchping$') || return 1
+    timeout "$((30 * count + 30))" /etc/init.d/watchping restart
+}
+
 # Probe a port: detach it from the LAN bridge, ask for DHCP, and require a
 # lease outside the mesh subnet plus real Internet reachability through it.
 # Detached ports are always reattached on failure.
@@ -414,7 +421,7 @@ promote_port() {
         uci set system.watchping.pinginterval=20s || return 1
         uci commit system || return 1
     fi
-    [ -x /etc/init.d/watchping ] && timeout 30 /etc/init.d/watchping restart || return 1
+    [ -x /etc/init.d/watchping ] && restart_watchping || return 1
     state_set guard_complete 1 || return 1
     log "$port is now the WAN port (interface wan)"
 }

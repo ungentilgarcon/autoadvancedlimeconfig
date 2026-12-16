@@ -286,6 +286,16 @@ echo refused
             self.assertIn("ERROR: could not lock recovery", output)
             self.assertIn("refused", output)
 
+    def test_watchping_restart_allows_time_for_each_interface(self):
+        output = self.run_shell("""
+uci() {
+    printf '%s\\n' 'system.watchping=watchping' 'system.watchping6=watchping'
+}
+timeout() { echo "$*"; }
+restart_watchping || exit 1
+""")
+        self.assertIn("90 /etc/init.d/watchping restart", output)
+
     def test_peer_check_requires_a_successful_ping(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ("shared-state", "jsonfilter"):
