@@ -43,6 +43,25 @@ class ModelFixTests(unittest.TestCase):
         path.chmod(mode)
         return path
 
+    def test_password_file_ignores_posix_mode_on_windows(self):
+        password_file = self.root / ".pass"
+        password_file.write_text("TEST=value\n", encoding="utf-8")
+        password_file.chmod(0o644)
+        with patch.object(deploy.sys, "platform", "win32"):
+            self.assertEqual(deploy.read_equipment_pass(password_file, require_vlan_keys=False),
+                             {"TEST": "value"})
+
+    @unittest.skipIf(os.name == "nt", "Windows does not support POSIX permission bits")
+    def test_password_file_requires_private_mode_on_unix(self):
+        password_file = self.root / ".pass"
+        password_file.write_text("TEST=value\n", encoding="utf-8")
+        password_file.chmod(0o644)
+        with self.assertRaisesRegex(deploy.DeployError, "Password file must be private"):
+            deploy.read_equipment_pass(password_file, require_vlan_keys=False)
+        password_file.chmod(0o600)
+        self.assertEqual(deploy.read_equipment_pass(password_file, require_vlan_keys=False),
+                         {"TEST": "value"})
+
     def args(self, **overrides):
         values = dict(
             device="aruba-ap-303", target=None, version="latest", feed_branch="master",

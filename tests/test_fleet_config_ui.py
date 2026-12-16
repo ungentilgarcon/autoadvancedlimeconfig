@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from http.server import HTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_fleet_archive import archive
 
@@ -18,6 +18,57 @@ spec = importlib.util.spec_from_file_location(
 )
 ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)
+
+
+class WindowsLauncherTests(unittest.TestCase):
+    def test_native_windows_starts_ui_in_selected_wsl_distribution(self):
+        with patch.object(ui.sys, "platform", "win32"), \
+             patch.dict(ui.os.environ, {"PICOT_WSL_DISTRIBUTION": "Debian"}), \
+             patch.object(ui.subprocess, "call", return_value=0) as call:
+            self.assertEqual(ui.main(), 0)
+        command = call.call_args.args[0]
+        self.assertEqual(command[:3], ["wsl.exe", "--distribution", "Debian"])
+        self.assertEqual(command[-4:], ["--exec", "python3", "wsl-entry.py", "fleet-config-ui.py"])
+
+    def test_missing_wsl_is_reported(self):
+        with patch.object(ui.sys, "platform", "win32"), \
+             patch.object(ui.subprocess, "call", side_effect=FileNotFoundError("wsl.exe")), \
+             patch("sys.stderr") as stderr:
+            self.assertEqual(ui.main(), 1)
+        self.assertIn("Cannot start WSL", "".join(call.args[0] for call in stderr.write.call_args_list))
+
+
+class DisconnectedClientTests(unittest.TestCase):
+    def test_disconnect_is_logged_without_leaking_response(self):
+        for during_headers in (True, False):
+            with self.subTest(during_headers=during_headers):
+                handler = object.__new__(ui.make_handler("private-token"))
+                handler.send_response = Mock()
+                handler.send_header = Mock()
+                handler.end_headers = Mock()
+                handler.wfile = Mock()
+                writer = handler.end_headers if during_headers else handler.wfile.write
+                writer.side_effect = BrokenPipeError()
+                with patch("sys.stderr") as stderr:
+                    handler.reply(200, b"private content", "application/json",
+                                  action="deploy", change_id="web-" + "a" * 24)
+                message = "".join(call.args[0] for call in stderr.write.call_args_list)
+                self.assertIn("deploy response (HTTP 200)", message)
+                self.assertIn("Change ID: web-" + "a" * 24, message)
+                self.assertIn("check before retrying", message)
+                self.assertNotIn("private content", message)
+                self.assertNotIn("private-token", message)
+                self.assertTrue(handler.close_connection)
+
+    def test_unrelated_write_errors_are_not_suppressed(self):
+        handler = object.__new__(ui.make_handler("token"))
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = OSError("unexpected")
+        with self.assertRaisesRegex(OSError, "unexpected"):
+            handler.reply(200, b"", "text/plain")
 
 
 class WebTests(unittest.TestCase):
@@ -62,6 +113,26 @@ class WebTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(request)
         self.assertEqual(error.exception.code, 403)
+
+    def test_live_scan_compares_only_selected_targets(self):
+        names = ("source", "first", "second", "excluded")
+        nodes = [ui.deployment.fleet.Node({"name": name, "host": f"root@192.0.2.{index}",
+                                           "mesh_ip": f"192.0.2.{index}"})
+                 for index, name in enumerate(names, 1)]
+        payload = {"inventory": "fleet.json", "discover": False, "seed": "",
+                   "target_mode": "nodes", "targets": "source,first,second", "source": "source"}
+        def details(selected):
+            return [{"name": node.name, "status": "available", "hostname": node.name,
+                     "board": "board"} for node in selected]
+        with patch.object(ui.deployment.fleet, "load_passwords"), \
+             patch.object(ui, "resolve_nodes", return_value=(nodes, [])), \
+             patch.object(ui, "inspect_inventory", side_effect=details), \
+             patch.object(ui.identity, "verify_nodes"), \
+             patch.object(ui.live_diff, "compare", return_value=([], [])) as compare:
+            with self.post("live-scan", payload) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(compare.call_args.args[0].name, "source")
+        self.assertEqual([node.name for node in compare.call_args.args[1]], ["first", "second"])
 
     def test_live_diff_requires_review_and_confirmation(self):
         source = ui.deployment.fleet.Node({"name": "source", "host": "root@192.0.2.1",

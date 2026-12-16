@@ -7,8 +7,10 @@ import base64
 import binascii
 import ipaddress
 import json
+import os
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -102,16 +104,20 @@ placeholder="PICOT-ap-0e9f34"></label>
 min="1" max="8192" value="256"></label>
 <button id="gateway-check" type="button">Dry run gateway preference</button>
 <h2>Compare live node configurations</h2>
-<p class="warning">Compare one reference with the selected targets above. Known identity,
-network and hardware settings, SSH keys, gateway preference and live Auto-WAN state are
-protected. Other files can still contain identity, passwords or hardware-specific settings:
+<p class="warning">Compare one reference with the targets selected below. Certain identity and
+network files, SSH keys, gateway preference and live Auto-WAN state are protected.
+Other files, including DHCP configuration, can contain identity, passwords or hardware-specific settings:
 review each diff before selecting it. Packages are installed, never intentionally removed.
 Kernel modules are excluded. Package and service effects cannot be rolled back.
 Auto-WAN's enabled state stays local; enabled instances restart after settings change.
 Other service states are not cloned. Only sysupgrade backup files and installed packages
 are compared; target-only items are shown but never removed. This does not flash firmware.</p>
 <label>Reference node <select id="live-source"><option value="">Refresh nodes first</option></select></label>
-<button id="live-scan" type="button">Compare live nodes</button>
+<label>Filter targets by model <select id="live-model"><option value="">All models</option></select></label>
+<p>Select target nodes. Changing the model filter clears targets outside that model.</p>
+<div id="live-targets"></div>
+<button id="live-scan" type="button">Compare selected targets</button>
+<button id="live-scan-all" type="button">Compare with all nodes</button>
 <p id="live-status" role="status"></p><div id="live-results"></div>
 <button id="live-select" type="button">Select reviewed files and listed packages</button>
 <button id="live-plan" type="button" disabled>Review selected changes</button>
@@ -141,9 +147,11 @@ const radioCheck=document.getElementById("radio-check");
 const gatewayInput=document.getElementById("gateway"), gatewayPenalty=document.getElementById("gateway-penalty");
 const gatewayMode=document.getElementById("gateway-mode"), gatewayCheck=document.getElementById("gateway-check");
 const liveSource=document.getElementById("live-source"), liveScan=document.getElementById("live-scan");
+const liveModel=document.getElementById("live-model"), liveTargets=document.getElementById("live-targets");
+const liveScanAll=document.getElementById("live-scan-all");
 const livePlan=document.getElementById("live-plan"), liveStatus=document.getElementById("live-status");
 const liveResults=document.getElementById("live-results"), liveDeploy=document.getElementById("live-deploy");
-let liveScanId=null;
+let liveScanId=null, liveTargetChoices=[], liveReady=false;
 const firmwareInput=document.getElementById("firmware"), firmwareCheck=document.getElementById("firmware-check");
 const firmwareFlash=document.getElementById("firmware-flash"), firmwareStatus=document.getElementById("firmware-status");
 let uploaded=null, planId=null, planNodes=[], planExcluded=[], changeCount=0, revision=0, deploying=false;
@@ -156,7 +164,8 @@ firmwarePlan=null;firmwarePhase=null;firmwareNodes=[];firmwarePilot=null;firmwar
 firmwareStatus.textContent=""}
 function updateDry(){dry.disabled=deploying||!uploaded||(!changeCount&&!uploaded.packages.trim());
 firmwareCheck.disabled=deploying||!firmwareInput.files.length;radioCheck.disabled=deploying;
-gatewayCheck.disabled=deploying;liveScan.disabled=deploying}
+gatewayCheck.disabled=deploying;liveScan.disabled=deploying||!liveReady;
+liveScanAll.disabled=deploying||!liveReady}
 function updatePackageOnly(){
 if(originalInput.files.length||editedInput.files.length)return false;
 uploaded={original:null,edited:null,packages:packagesInput.value};changeCount=0;
@@ -167,9 +176,20 @@ reader.readAsDataURL(file);});}
 async function post(path,payload){const response=await fetch(path,{method:"POST",
 headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
 const data=await response.json();if(!response.ok)throw new Error(data.error);return data}
+function updateLiveTargets(){
+for(const item of liveTargetChoices){
+item.row.hidden=!!liveModel.value&&item.model!==liveModel.value;
+item.choice.disabled=item.choice.value===liveSource.value;
+if(item.row.hidden||item.choice.disabled)item.choice.checked=false;
+}}
+function clearLiveNodes(){
+liveReady=false;liveTargetChoices=[];liveTargets.replaceChildren();liveSource.replaceChildren();
+liveModel.replaceChildren();updateDry()}
 async function refreshNodes(){
 const version=++nodeRevision, inventory=inventoryInput.value.trim();
 const seed=seedInput.value.trim();
+const selectedSource=liveSource.value;
+clearLiveNodes();
 nodeResults.replaceChildren();
 if(!inventory&&(!discoverInput.checked||!seed)){
 nodeStatus.textContent=discoverInput.checked?"Enter a mesh seed SSH host or an inventory path.":
@@ -178,12 +198,22 @@ nodeStatus.textContent="Checking inventory nodes (read-only)...";
 try{
 const data=await post("nodes",{inventory,discover:discoverInput.checked,seed});
 if(version!==nodeRevision)return;
-const selectedSource=liveSource.value;liveSource.replaceChildren();
 const empty=document.createElement("option");empty.value="";empty.textContent="Select reference node";
 liveSource.append(empty);
-for(const node of data.nodes.filter(item=>item.status==="available")){
+const available=data.nodes.filter(item=>item.status==="available");
+const allModels=document.createElement("option");allModels.value="";allModels.textContent="All models";
+liveModel.append(allModels);
+for(const model of [...new Set(available.map(node=>node.model_id).filter(Boolean))].sort()){
+const option=document.createElement("option");option.value=model;option.textContent=model;liveModel.append(option)}
+for(const node of available){
 const option=document.createElement("option");option.value=node.name;option.textContent=node.name;
-liveSource.append(option)}liveSource.value=selectedSource;
+liveSource.append(option);
+const row=document.createElement("label"), choice=document.createElement("input"), name=document.createElement("span");
+choice.type="checkbox";choice.value=node.name;
+choice.addEventListener("change",()=>{invalidate();liveResults.replaceChildren();liveStatus.textContent=""});
+name.textContent=" "+node.name+" ("+(node.model_id||"unknown model")+")";row.append(choice,name);
+liveTargets.append(row);liveTargetChoices.push({row,choice,model:node.model_id})}
+liveSource.value=selectedSource;updateLiveTargets();liveReady=true;updateDry();
 const table=document.createElement("table"), header=document.createElement("tr");
 for(const name of ["Node","Source","SSH host","Live hostname","Live model","Model ID","Status","Identity"]){
 const th=document.createElement("th");th.textContent=name;header.append(th)}table.append(header);
@@ -239,11 +269,11 @@ if(!updatePackageOnly())updateDry()});
 firmwareInput.addEventListener("change",()=>{invalidate();firmwareStatus.textContent="";updateDry()});
 for(const input of [document.getElementById("mode")]){
 input.addEventListener("change",()=>{invalidate();status.textContent=""})}
-inventoryInput.addEventListener("input",()=>{invalidate();status.textContent="";nodeRevision++;
+inventoryInput.addEventListener("input",()=>{invalidate();clearLiveNodes();status.textContent="";nodeRevision++;
 nodeResults.replaceChildren();nodeStatus.textContent="Inventory changed; refresh the node list."});
 inventoryInput.addEventListener("change",()=>refreshNodes());
 for(const input of [seedInput,discoverInput]){
-input.addEventListener("input",()=>{invalidate();status.textContent="";nodeRevision++;
+input.addEventListener("input",()=>{invalidate();clearLiveNodes();status.textContent="";nodeRevision++;
 nodeResults.replaceChildren();nodeStatus.textContent="Discovery settings changed; refresh the node list."});
 input.addEventListener("change",()=>refreshNodes())}
 form.addEventListener("submit",async event=>{event.preventDefault();status.textContent="Comparing...";
@@ -325,13 +355,21 @@ status.textContent="Gateway preference dry run passed for: "+result.nodes.join("
 (result.preferred?"Preferred: "+result.preferred+"; other gateway penalty: "+result.penalty:
 "Preference will be removed")+". "+(result.actions||[]).join("; ")+". No routers were changed.";
 }catch(error){if(version===revision)status.textContent="Error: "+error.message}});
-liveSource.addEventListener("change",()=>{invalidate();liveResults.replaceChildren();liveStatus.textContent=""});
-liveScan.addEventListener("click",async()=>{
+for(const input of [liveSource,liveModel])input.addEventListener("change",()=>{
+invalidate();updateLiveTargets();liveResults.replaceChildren();liveStatus.textContent=""});
+async function compareLive(all){
+if(!liveSource.value){liveStatus.textContent="Select a reference node.";return}
+const selected=liveTargetChoices.filter(item=>item.choice.checked&&!item.choice.disabled)
+.map(item=>item.choice.value);
+if(!all&&!selected.length){liveStatus.textContent="Select at least one target node.";return}
+if(all&&!confirm("Are you sure you want to compare with all inventory and discovered nodes? This can generate significant "+
+"network traffic and take time on a large fleet."))return;
 invalidate();liveResults.replaceChildren();liveStatus.textContent="Comparing live nodes...";
 const version=revision;
 try{
 const result=await post("live-scan",{inventory:inventoryInput.value,discover:discoverInput.checked,
-seed:seedInput.value.trim(),target_mode:targetMode.value,targets:targetsInput.value,source:liveSource.value});
+seed:seedInput.value.trim(),target_mode:all?"all":"nodes",
+targets:all?"":selected.join(","),source:liveSource.value});
 if(version!==revision)return;
 liveScanId=result.scan_id;
 for(const item of result.differences){
@@ -355,7 +393,9 @@ liveStatus.textContent=result.differences.length+" differences; select what to s
 (result.skipped.length?"Protected or unsupported: "+result.skipped.join(", ")+". ":"")+
 (result.excluded_candidates.length?"Unverified candidates excluded: "+
 result.excluded_candidates.join(", ")+". ":"")+"Review files individually.";
-}catch(error){if(version===revision)liveStatus.textContent="Error: "+error.message}});
+}catch(error){if(version===revision)liveStatus.textContent="Error: "+error.message}}
+liveScan.addEventListener("click",()=>compareLive(false));
+liveScanAll.addEventListener("click",()=>compareLive(true));
 document.getElementById("live-select").addEventListener("click",()=>{
 for(const item of document.querySelectorAll("#live-results input:not(:disabled)"))item.checked=true;
 revision++;planId=null;deploy.disabled=true;liveDeploy.disabled=true});
@@ -617,18 +657,27 @@ def make_handler(token: str):
         def log_message(self, format: str, *args: object) -> None:
             return
 
-        def reply(self, status: int, content: bytes, content_type: str) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'unsafe-inline'; "
-                             "style-src 'unsafe-inline'; connect-src 'self'; "
-                             "form-action 'self'; frame-ancestors 'none'")
-            self.end_headers()
-            self.wfile.write(content)
+        def reply(self, status: int, content: bytes, content_type: str, *,
+                  action: str | None = None, change_id: str | None = None) -> None:
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(content)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; script-src 'unsafe-inline'; "
+                                 "style-src 'unsafe-inline'; connect-src 'self'; "
+                                 "form-action 'self'; frame-ancestors 'none'")
+                self.end_headers()
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+                operation = action or "request"
+                change = f" Change ID: {change_id}." if change_id else ""
+                print(f"Client disconnected before receiving the {operation} response "
+                      f"(HTTP {status}).{change} The operation may have changed nodes; "
+                      "check before retrying.", file=sys.stderr, flush=True)
 
         def do_GET(self) -> None:
             if self.path != f"/{token}/":
@@ -962,12 +1011,31 @@ def make_handler(token: str):
                     ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
                 result = {"error": str(error)}
                 status = 400
-            self.reply(status, json.dumps(result).encode(), "application/json")
+            change_id = result.get("change_id")
+            if not isinstance(change_id, str):
+                match = re.search(r"\bChange ID: (web-[0-9a-f]{24})\b", result.get("error", ""))
+                change_id = match.group(1) if match else None
+            self.reply(status, json.dumps(result).encode(), "application/json",
+                       action=action, change_id=change_id)
 
     return Handler
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        command = ["wsl.exe"]
+        distribution = os.environ.get("PICOT_WSL_DISTRIBUTION")
+        if distribution:
+            command.extend(["--distribution", distribution])
+        command.extend(["--cd", str(Path(__file__).resolve().parent), "--exec",
+                        "python3", "wsl-entry.py", "fleet-config-ui.py"])
+        print("Starting the fleet interface in WSL; open the printed URL if the browser does not open.",
+              flush=True)
+        try:
+            return subprocess.call(command)
+        except OSError as error:
+            print(f"Cannot start WSL: {error}", file=sys.stderr)
+            return 1
     token = secrets.token_urlsafe(32)
     server = HTTPServer(("127.0.0.1", 0), make_handler(token))
     url = f"http://127.0.0.1:{server.server_port}/{token}/"

@@ -661,7 +661,7 @@ def read_equipment_pass(path: Path, require_vlan_keys: bool = True) -> dict[str,
             f"Private password file not found: {path}. "
             f"Copy {ROOT / '.pass.example'} to {DEFAULT_PASS_FILE} and fill it in."
         )
-    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+    if sys.platform != "win32" and stat.S_IMODE(path.stat().st_mode) & 0o077:
         raise DeployError(
             f"Password file must be private; run chmod 600 {path}"
         )

@@ -65,7 +65,21 @@ documented `python3` commands directly from the WSL checkout.
 Run `.\wsl-run.ps1 ui` to start the fleet interface, then open the printed
 localhost URL in a Windows browser if WSL cannot launch a browser itself.
 Keep that URL private; it contains the session access token. Stop the
-interface with Ctrl+C.
+interface with Ctrl+C. Running `python fleet-config-ui.py` directly on Windows
+also launches the UI in WSL, using the default distribution or
+`PICOT_WSL_DISTRIBUTION` if set. Install `sshpass` in that distribution if
+password authentication is configured; WSL uses its own SSH keys and trusted
+host keys.
+
+Closing the browser does not cancel an operation already in progress. If a
+response cannot be delivered, the terminal reports the operation and, when
+available, its change ID. Check the affected nodes before retrying.
+
+When running Python natively on Windows, the Unix `chmod 600` check is skipped
+because it does not reflect Windows file permissions. Restrict access to `.pass`
+using Windows security settings; the tools do not verify its Windows ACL. Native
+Windows execution is not fully supported, so use the WSL launcher for fleet
+operations.
 
 To run the local checks in WSL:
 
@@ -1308,10 +1322,13 @@ have their hostname checked again before deployment.
 
 #### Compare and synchronize live nodes
 
-In the fleet UI, choose the targets using **All**, **Node names**, or **Models**,
-then choose a reference node under **Compare live nodes**. Compare, review each
-file diff, and select only the files and packages you want on each target.
-The source is automatically excluded from the targets. Run the live sync dry
+In the fleet UI, refresh the available nodes, then under **Compare live node
+configurations**, choose a reference and check one or more targets. Optionally
+filter the target list by model; changing the filter clears targets outside that
+model. **Compare with all nodes** asks for confirmation because a fleet-wide
+comparison can create substantial network traffic. Review each file diff and
+select only the files and packages you want on each target. The source is
+automatically excluded from the targets. Run the live sync dry
 run, check its exact actions and targets, and type `DEPLOY` to confirm. Start
 with one pilot and keep independent recovery access; rollback is best effort.
 
@@ -1323,6 +1340,12 @@ SSH-key, recovery and gateway-preference files are excluded, but arbitrary
 custom files may still contain secrets or node-specific settings. Review every
 file carefully. Clicking **Review diff** reveals its values in the local
 browser; keep the browser and tokenized UI URL private.
+
+For example, `/etc/config/dhcp` is not protected and may contain a
+`node_name_dns` host record with that node's names and addresses. Do not select
+it if the diff would replace those with the reference node's identity: this
+may break local DNS or direct traffic to the wrong node. Selection applies to
+the whole file, not individual diff lines.
 
 Only missing selected packages are requested. Kernel modules and the kernel
 are excluded; on different board models, names containing `firmware` or
@@ -1340,6 +1363,9 @@ copied init scripts are not automatically enabled or restarted. Configuration
 reload and service side effects are not guaranteed to roll back. Deployment
 also installs the fleet recovery helpers. Check service status and logs after
 deployment and use the Auto-WAN installation instructions above if necessary.
+The Auto-WAN merge may reorder options or change their quoting without changing
+their values. Such formatting-only differences need not be selected and would
+otherwise trigger an unnecessary restart of an enabled service.
 
 #### Firmware images in the UI
 
