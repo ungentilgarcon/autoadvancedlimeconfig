@@ -1,5 +1,91 @@
 # Emulator test journal
 
+## 2026-11-03: package-only interface and dependencies
+
+- On one isolated LibreMesh/OpenWrt 25.12 QEMU node, a package-only dry run
+  left the package database unchanged. A confirmed deployment installed
+  `jq` and `git-http` and automatically pulled the initially absent `git`,
+  `libcurl4`, and `libnghttp2-14` dependencies.
+- A separate browser check used a mocked fleet backend: entering package names
+  enabled the dry run without backup uploads or comparison, and editing names
+  invalidated the previous deployment plan.
+
+## 2026-11-03: APK and OPKG UI deployment
+
+- Exercised a mixed two-node QEMU fleet using LibreMesh/OpenWrt 25.12 APK and
+  OpenWrt 24.10 OPKG. After updating package indexes, a dry run did not change
+  the package databases or install the requested package. Package-and-file
+  deployment and package-only deployment both installed real packages.
+- A deliberately unreachable OPKG feed caused the second node to fail after
+  the first node installed its package. The UI reported the partial outcome,
+  did not deploy files, and succeeded after restoring the feed and rerunning
+  the dry run. No physical devices were contacted.
+- OPKG `--noaction install` attempted a download and failed even though the
+  package was available. Its dry-run check therefore verifies requested
+  package metadata only, not dependency resolution. APK uses its simulation.
+
+## 2026-11-03: UI file deployment enabled
+
+- The normal UI endpoint was exercised on three isolated VMs. Dry run and
+  confirmation, node-specific merges, executable files, stale-target rejection,
+  watchdog rollback, cancellation, competing UCI/file operations, deadline
+  extension and reboot recovery passed. Modified-file ownership and modes
+  were checked. No physical devices were contacted.
+- The separate UCI fleet scenarios also passed with shared locking. This does
+  not establish atomic confirmation, routing-protocol convergence or physical
+  radio behavior; package installation was not implemented at the time.
+
+## 2026-11-03: experimental archive file rollout
+
+- Ran `python3 emulator/run_fleet_file_scenarios.py --image emulator/images/lime.img`
+  on three isolated LibreMesh x86/64 VMs. The harness explicitly enables an
+  then-disabled experimental deployment endpoint; no physical nodes were
+  contacted.
+- The dry run left files unchanged, and deployment without the exact
+  confirmation was rejected. A staged rollout preserved node-specific UCI
+  values and installed executable files under `/usr/sbin` and `/opt`.
+- Changing a node's target file after dry run aborted staging without
+  overwriting any node. On one VM, the watchdog restored a modified file and
+  its mode, restored a deleted file, and removed an added file.
+- QEMU exposed missing `stat`/`base64` utilities and, more importantly,
+  ignored staging validation failures. The helper now uses available
+  utilities and propagates validation failures; the scenario passed after
+  these fixes.
+- These tests do not establish safe concurrency between apply and rollback,
+  cross-controller locking, boot recovery, network-breaking changes, or
+  partial confirmation behavior. The normal UI deployment endpoint was
+  disabled at the time, and package installation was not implemented.
+
+## 2026-11-03: correction to earlier ping results
+
+Several checks in `run_scenarios.py` run ping with output redirected and
+`check=False`, then treat empty output as success. A failed ping can therefore
+be reported as a pass. Earlier claims below about mesh ping, failover and
+overlay reachability based on those checks are not verified; rerun them with
+exit-status-aware assertions. Other observations are not automatically
+validated by this correction.
+
+### Fleet configuration test
+
+- Ran `python3 emulator/run_fleet_scenarios.py --image emulator/images/lime.img`
+  on three x86/64 LibreMesh VMs with a shared emulated mesh link. The runner
+  uses isolated disks and SSH state; no physical nodes were changed.
+- Verified two-packet peer reachability in both directions, sequential
+  `config-safe` application and confirmation, scheduled `config-breaking`
+  application and confirmation on all three nodes, rejection on one node
+  without applying or leaking UCI deltas to any node, and restoration by the
+  watchdog after its eight-second timeout.
+- QEMU exposed that `uci batch` can return 0 after printing `uci: Entry not
+  found`; staging previously used quiet mode and accepted that failure.
+  The helper now treats UCI diagnostics as failure and isolates scratch UCI
+  deltas. The negative staging test passed after the fix.
+- The scheduled test changed a harmless logging parameter with `apply: none`;
+  it did not break connectivity. Firmware flashing, actual radio changes,
+  boot-time rollback and failures during arming or confirmation were not
+  tested. An earlier triangle-topology run intermittently failed peer health
+  checks; the passing fleet run uses a shared link and does not prove that
+  the controller tolerates transient packet loss.
+
 ## 2026-11-02
 
 ### Credentialed first-boot script ordering correction
@@ -18,14 +104,29 @@
   SHA-256 is
   `e4ec0f4eb362b608711f2ecb055798c59bf908a1c4e0b6aa8576055a71c80f0f`.
   This verifies image contents and ordering, not physical AP first boot.
-- Added a root-only `/usr/sbin/picot-wifi-configure` recovery command to the
-  image. It confirms before applying, backs up current LibreMesh/network/Wi-Fi
-  UCI files, regenerates config, and restarts the network and Wi-Fi.
+- Added a root-only `/usr/sbin/autoadvancedlimeconfig-configure` recovery
+  command to the image. It confirms before applying, backs up current
+  LibreMesh/network/Wi-Fi UCI files, regenerates config, and restarts the
+  network and Wi-Fi. The rebuilt image's command matches the current generator
+  and private `.pass` byte-for-byte; the old command path is absent, mode is
+  `0700`, and shell syntax passes.
 - Both generated scripts set the earlier PICOT AP hostname template
   `PICOT-ap-%M4%M5%M6` in `lime-node.system.hostname`, as well as the Wi-Fi and
   mesh settings. Rebuilt image SHA-256:
-  `901f0cebc30610ae2252eaffb66325247ab7c8a8fef2ab6331cb7ca56d24a6ea`.
+  `d888cde2ddda0d36d9b2bb7bc1929ec0dd6524127a76c6328f79820d3c48e594`.
   Physical AP behavior still requires a hardware pilot.
+- Consolidated the active Wi-Fi keys into the shared `.pass` fields
+  `MAIN_WIFI_KEY` and `MESH_WIFI_KEY` for both supported device profiles, and
+  made the hostname template configurable through `AP_HOSTNAME`. Migrated the
+  ignored local `.pass` from the existing matching per-device fields without
+  adding any credentials to Git.
+- Replaced the per-device admin-password entries with the shared optional
+  `OPENWRT_ADMIN_PASSWORD`. When nonblank, the local builder SHA-512-hashes it
+  and both scripts update the root shadow entry; recovery backs up `/etc/shadow`.
+  The local field is restricted to 8–128 printable ASCII characters. For this
+  private build it was populated locally; the embedded hash was verified against
+  that value without exposing it. Generated scripts and shadow update logic
+  passed validation.
 
 ### VXLAN implementation and verification status
 

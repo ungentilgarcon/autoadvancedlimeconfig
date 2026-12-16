@@ -27,6 +27,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SELECTOR = "https://firmware-selector.libremesh.org"
 DEFAULT_EXTRAS_FILE = ROOT / "firmware-selector-packages.txt"
+MODEL_FIXES_DIR = ROOT / "fixes"
+RADIO_RECOVERY_INIT = Path("etc/init.d/picot-radio-recovery")
+RADIO_RECOVERY_SCRIPT = Path("usr/sbin/picot-radio-recovery")
+RADIO_RECOVERY_CONFIG = Path("etc/config/picot-radio-recovery")
+RADIO_RECOVERY_LINK = Path("etc/rc.d/S99picot-radio-recovery")
 DEFAULT_PASS_FILE = ROOT / ".pass"
 VLAN_SCRIPT = ROOT / "apply-libremesh-vlans.sh"
 VLAN_RECOVERY_SCRIPT = ROOT / "picot-vlan-recovery"
@@ -49,6 +54,14 @@ DEVICES = {
 
 class DeployError(Exception):
     pass
+
+
+def sysupgrade_background_command(remote_image: str) -> str:
+    return (
+        "trap '' HUP; (sleep 2; exec sysupgrade -c -v "
+        + shlex.quote(remote_image)
+        + ") >/tmp/libremesh-sysupgrade.log 2>&1 </dev/null &"
+    )
 
 
 def _ssh_command(program: str) -> list[str]:
@@ -310,6 +323,95 @@ def fetch_profile(config: dict, version: str, device: dict) -> tuple[dict, dict,
     return overview, profile_index, profile
 
 
+def list_devices(args: argparse.Namespace) -> None:
+    """Print Selector profiles whose id, vendor or model match every search word."""
+    config = selector_config()
+    status, versions = http_json(f"{config['image_url']}/.versions.json")
+    if status != 200:
+        raise DeployError(f"Could not retrieve OpenWrt release list (HTTP {status})")
+    version = versions.get("stable_version") if args.version == "latest" else args.version
+    if not version or not re.fullmatch(r"[A-Za-z0-9._-]+", version):
+        raise DeployError(f"Invalid or unavailable release version: {version!r}")
+    base = (
+        f"{config['image_url']}/snapshots"
+        if version == "SNAPSHOT"
+        else f"{config['image_url']}/releases/{version}"
+    )
+    status, overview = http_json(f"{base}/.overview.json")
+    if status != 200:
+        raise DeployError(f"OpenWrt {version} profile list unavailable (HTTP {status})")
+
+    words = " ".join(args.list_devices).lower().split()
+    rows = []
+    for profile in overview.get("profiles", []):
+        titles = [
+            " ".join(
+                part
+                for part in (t.get("vendor"), t.get("model"), t.get("variant"))
+                if part
+            )
+            for t in profile.get("titles", [])
+        ]
+        haystack = " ".join([profile.get("id", ""), *titles]).lower().replace("-", " ")
+        if all(word.replace("-", " ") in haystack for word in words):
+            rows.append((profile.get("id", ""), profile.get("target", ""), "; ".join(titles)))
+    if not rows:
+        raise DeployError(f"No OpenWrt {version} profile matches {' '.join(args.list_devices)!r}")
+    print(f"OpenWrt {version} profiles matching '{' '.join(words)}':")
+    width = max(len(row[0]) for row in rows)
+    for profile_id, target, title in sorted(rows):
+        print(f"  {profile_id:<{width}}  {target:<22} {title}")
+    print("Use the first column with --device (add --target if one id has several targets).")
+
+
+def model_fix_files(device: dict, fixes_dir: Path | None = None) -> list[tuple[Path, Path]]:
+    target = device["target"]
+    profile = device["profile"]
+    if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", target) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.+-]*", profile
+    ):
+        raise DeployError("Invalid target or profile for model fixes")
+    root = fixes_dir if fixes_dir is not None else MODEL_FIXES_DIR
+    for component in (*target.split("/"), profile, "files"):
+        if root.is_symlink():
+            raise DeployError(f"Model fixes directory must not be a symlink: {root}")
+        root = root / component
+    if root.is_symlink():
+        raise DeployError(f"Model fixes directory must not be a symlink: {root}")
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise DeployError(f"Model fixes path is not a directory: {root}")
+    files = []
+    for path in sorted(root.rglob("*")):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode) or mode & 0o7000:
+            raise DeployError(f"Unsupported model fix file or permissions: {path}")
+        files.append((path, path.relative_to(root)))
+    return files
+
+
+def has_radio_recovery(device: dict, fix_files: list[tuple[Path, Path]]) -> bool:
+    files = {relative: source for source, relative in fix_files}
+    components = {RADIO_RECOVERY_INIT, RADIO_RECOVERY_SCRIPT, RADIO_RECOVERY_CONFIG}
+    if not files.keys() & components:
+        return False
+    if (
+        device["target"] != "ipq40xx/generic"
+        or device["profile"] != "aruba_ap-303"
+        or not components <= files.keys()
+    ):
+        raise DeployError("Radio recovery requires all AP-303 overlay components")
+    for path in (RADIO_RECOVERY_INIT, RADIO_RECOVERY_SCRIPT):
+        if not files[path].stat().st_mode & 0o111:
+            raise DeployError(f"Radio recovery file is not executable: /{path}")
+    if RADIO_RECOVERY_LINK in files:
+        raise DeployError(f"Model fix conflicts with generated image file: /{RADIO_RECOVERY_LINK}")
+    return True
+
+
 def build_image(args: argparse.Namespace) -> Path | None:
     if args.inject_pass and args.uci_defaults:
         raise DeployError(
@@ -332,6 +434,13 @@ def build_image(args: argparse.Namespace) -> Path | None:
         )
     device = resolve_device(args.device, getattr(args, "target", None))
     overview, profile_index, profile = fetch_profile(config, version, device)
+    fixes_dir = getattr(args, "fixes_dir", None)
+    if fixes_dir is not None:
+        fixes_dir = fixes_dir.expanduser().absolute()
+        if not fixes_dir.is_dir():
+            raise DeployError(f"Model fixes directory not found: {fixes_dir}")
+    fix_files = model_fix_files(device, fixes_dir)
+    radio_recovery = has_radio_recovery(device, fix_files)
     packages = unique(
         list(profile_index.get("default_packages", []))
         + list(profile.get("device_packages", []))
@@ -382,14 +491,18 @@ def build_image(args: argparse.Namespace) -> Path | None:
         "repository_keys": config["repository_keys"],
         "repositories_mode": "append",
     }
+    custom_defaults = None
     if args.uci_defaults:
         defaults_path = Path(args.uci_defaults).expanduser().resolve()
         if not defaults_path.is_file():
             raise DeployError(f"UCI-defaults file not found: {defaults_path}")
-        defaults = defaults_path.read_text(encoding="utf-8")
-        if len(defaults) > 256_000:
+        custom_defaults = defaults_path.read_text(encoding="utf-8")
+        if len(custom_defaults) > 256_000:
             raise DeployError("UCI-defaults file is larger than 256 KB")
-        request["defaults"] = defaults
+
+    local_build = bool(args.inject_pass or args.uci_defaults or fix_files)
+    if local_build and getattr(args, "image_type", "sysupgrade") != "sysupgrade":
+        raise DeployError("Local builds with credentials, defaults or model fixes support sysupgrade images only")
 
     if args.dry_run:
         print(f"Selector stable release: {version}")
@@ -398,16 +511,40 @@ def build_image(args: argparse.Namespace) -> Path | None:
         print(f"OpenWrt packages: {' '.join(asu_packages) or '(none)'}")
         print(f"LibreMesh packages: {' '.join(lime_packages) or '(none)'}")
         print(f"Resolved repositories: {json.dumps(request['repositories'], sort_keys=True)}")
+        print(f"Model fixes directory: {fixes_dir or MODEL_FIXES_DIR}")
+        print(f"Model fix files: {len(fix_files)}")
+        for _, relative in fix_files:
+            print(f"  /{relative.as_posix()}")
+        if radio_recovery:
+            print(f"  /{RADIO_RECOVERY_LINK} -> ../init.d/picot-radio-recovery")
+        if local_build:
+            print("Build method: local ImageBuilder; custom files are not sent to ASU.")
+        else:
+            print("Build method: Firmware Selector ASU.")
         if args.inject_pass:
             values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
-            pass_fields_for_device(device, values)
+            wifi_keys_from_pass(values)
+            hostname = ap_hostname_from_pass(values)
+            admin_password = openwrt_admin_password_from_pass(values)
+            print(f"LibreMesh hostname template: {hostname}")
             print("Password injection: local ImageBuilder; values are not sent to ASU.")
+            print(
+                "OpenWrt root password: "
+                + ("will be embedded as a local hash." if admin_password else "unchanged.")
+            )
         print("Dry run: no image build was requested.")
         return None
 
-    if args.inject_pass:
-        values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
-        main_key, mesh_key = pass_fields_for_device(device, values)
+    if local_build:
+        main_key = mesh_key = hostname = admin_password_hash = ""
+        if args.inject_pass:
+            values = read_equipment_pass(args.pass_file, require_vlan_keys=False)
+            main_key, mesh_key = wifi_keys_from_pass(values)
+            hostname = ap_hostname_from_pass(values)
+            admin_password = openwrt_admin_password_from_pass(values)
+            admin_password_hash = (
+                hash_openwrt_admin_password(admin_password) if admin_password else ""
+            )
         return build_local_image(
             args=args,
             config=config,
@@ -417,6 +554,10 @@ def build_image(args: argparse.Namespace) -> Path | None:
             repositories=request["repositories"],
             main_key=main_key,
             mesh_key=mesh_key,
+            hostname=hostname,
+            admin_password_hash=admin_password_hash,
+            fix_files=fix_files,
+            custom_defaults=custom_defaults,
         )
 
     url = f"{config['asu_url']}/api/v1/build"
@@ -635,18 +776,9 @@ def read_equipment_pass(path: Path, require_vlan_keys: bool = True) -> dict[str,
     return values
 
 
-def pass_fields_for_device(device: dict, values: dict[str, str]) -> tuple[str, str]:
-    if device["profile"] == "aruba_ap-303":
-        main_name, mesh_name = "ARUBA_MAIN_WIFI_KEY", "ARUBA_MESH_KEY"
-    elif device["profile"] == "xiaomi_redmi-router-ax6000-ubootmod":
-        main_name, mesh_name = "PICOT0_MAIN_WIFI_KEY", "PICOT0_MESH_KEY"
-    else:
-        raise DeployError(
-            "--inject-pass currently supports aruba-ap-303 and "
-            "redmi-ax6000-ubootmod only"
-        )
+def wifi_keys_from_pass(values: dict[str, str]) -> tuple[str, str]:
     result = []
-    for name in (main_name, mesh_name):
+    for name in ("MAIN_WIFI_KEY", "MESH_WIFI_KEY"):
         value = values.get(name, "")
         if not 8 <= len(value) <= 63 or not value.isascii() or any(
             ord(char) < 32 or ord(char) > 126 for char in value
@@ -656,7 +788,84 @@ def pass_fields_for_device(device: dict, values: dict[str, str]) -> tuple[str, s
     return result[0], result[1]
 
 
-def lime_node_uci_commands(main_key: str, mesh_key: str) -> list[str]:
+def ap_hostname_from_pass(values: dict[str, str]) -> str:
+    hostname = values.get("AP_HOSTNAME", "")
+    valid_hostname = re.fullmatch(
+        r"(?:[A-Za-z0-9]|%M[1-6]|%H)(?:[A-Za-z0-9.-]|%M[1-6]|%H)*",
+        hostname,
+    )
+    if (
+        not hostname
+        or len(hostname) > 63
+        or not valid_hostname
+        or hostname.endswith(("-", "."))
+    ):
+        raise DeployError(
+            "AP_HOSTNAME in .pass must be 1-63 characters using hostname "
+            "characters and optional LibreMesh %M1-%M6 or %H tokens"
+        )
+    return hostname
+
+
+def openwrt_admin_password_from_pass(values: dict[str, str]) -> str:
+    password = values.get("OPENWRT_ADMIN_PASSWORD", "")
+    if password and (
+        not 8 <= len(password) <= 128
+        or not password.isascii()
+        or any(ord(char) < 32 or ord(char) > 126 for char in password)
+    ):
+        raise DeployError(
+            "OPENWRT_ADMIN_PASSWORD in .pass must be 8-128 printable ASCII characters"
+        )
+    return password
+
+
+def hash_openwrt_admin_password(password: str) -> str:
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise DeployError(
+            "Setting OPENWRT_ADMIN_PASSWORD requires OpenSSL on the build computer"
+        )
+    result = subprocess.run(
+        [openssl, "passwd", "-6", "-stdin"],
+        input=password + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise DeployError("OpenSSL could not hash OPENWRT_ADMIN_PASSWORD")
+    password_hash = result.stdout.strip()
+    if not re.fullmatch(r"\$6\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+", password_hash):
+        raise DeployError("OpenSSL returned an invalid SHA-512 password hash")
+    return password_hash
+
+
+def root_password_update_commands(password_hash: str) -> list[str]:
+    if not password_hash:
+        return []
+    awk_program = (
+        'BEGIN { OFS=":" } '
+        '$1 == "root" { $2=password_hash; changed=1 } '
+        '{ print } END { if (!changed) exit 1 }'
+    )
+    return [
+        '[ -f /etc/shadow ] || { echo "Root password database not found." >&2; exit 1; }',
+        'shadow_tmp="/etc/shadow.picot.$$"',
+        (
+            f"awk -F: -v password_hash={shlex.quote(password_hash)} "
+            f"{shlex.quote(awk_program)} /etc/shadow > \"$shadow_tmp\" "
+            '|| { rm -f "$shadow_tmp"; echo "Could not update root password." >&2; exit 1; }'
+        ),
+        'chown 0:0 "$shadow_tmp"',
+        'chmod 600 "$shadow_tmp"',
+        'mv -f "$shadow_tmp" /etc/shadow',
+    ]
+
+
+def lime_node_uci_commands(
+    main_key: str, mesh_key: str, hostname: str
+) -> list[str]:
     settings = {
         "ap_ssid": "villapicot",
         "ap_key": main_key,
@@ -670,7 +879,7 @@ def lime_node_uci_commands(main_key: str, mesh_key: str) -> list[str]:
     }
     lines = [
         "uci set lime-node.system=lime",
-        "uci set lime-node.system.hostname=PICOT-ap-%M4%M5%M6",
+        f"uci set {shlex.quote(f'lime-node.system.hostname={hostname}')}",
         "uci set lime-node.wifi=lime",
         "uci -q delete lime-node.wifi.modes || true",
         "uci add_list lime-node.wifi.modes=ap",
@@ -685,19 +894,40 @@ def lime_node_uci_commands(main_key: str, mesh_key: str) -> list[str]:
     return "\n".join(lines)
 
 
-def build_lime_wifi_defaults(main_key: str, mesh_key: str) -> str:
+def build_lime_wifi_defaults(
+    main_key: str, mesh_key: str, hostname: str, admin_password_hash: str = ""
+) -> str:
     return "\n".join(
         [
             "#!/bin/sh",
             "set -eu",
-            lime_node_uci_commands(main_key, mesh_key),
+            lime_node_uci_commands(main_key, mesh_key, hostname),
+            *root_password_update_commands(admin_password_hash),
             "exit 0",
             "",
         ]
     )
 
 
-def build_lime_wifi_recovery(main_key: str, mesh_key: str) -> str:
+def build_lime_wifi_recovery(
+    main_key: str,
+    mesh_key: str,
+    hostname: str,
+    admin_password_hash: str = "",
+) -> str:
+    prompt = (
+        "This will update LibreMesh config and root password; network access may drop."
+        if admin_password_hash
+        else "This will regenerate LibreMesh Wi-Fi config and may disconnect the network."
+    )
+    backup_shadow = (
+        [
+            '[ -f /etc/shadow ] || { echo "Root password database not found." >&2; exit 1; }',
+            'cp -p /etc/shadow "$backup_dir/shadow"',
+        ]
+        if admin_password_hash
+        else []
+    )
     return "\n".join(
         [
             "#!/bin/sh",
@@ -706,7 +936,7 @@ def build_lime_wifi_recovery(main_key: str, mesh_key: str) -> str:
             'for command in uci lime-config lime-apply wifi; do',
             '    command -v "$command" >/dev/null 2>&1 || { echo "Required command not found: $command" >&2; exit 1; }',
             "done",
-            'printf "%s\\n" "This will regenerate LibreMesh Wi-Fi config and may disconnect the network."',
+            f"printf '%s\\n' {shlex.quote(prompt)}",
             'printf "%s" "Type APPLY to continue: "',
             'IFS= read -r answer || exit 1',
             '[ "$answer" = APPLY ] || { echo "Cancelled."; exit 1; }',
@@ -716,12 +946,18 @@ def build_lime_wifi_recovery(main_key: str, mesh_key: str) -> str:
             'for name in lime-node network wireless; do',
             '    [ ! -f "/etc/config/$name" ] || cp -p "/etc/config/$name" "$backup_dir/$name"',
             "done",
+            *backup_shadow,
             'printf "Previous config files saved under %s\\n" "$backup_dir"',
-            lime_node_uci_commands(main_key, mesh_key),
+            lime_node_uci_commands(main_key, mesh_key, hostname),
+            *root_password_update_commands(admin_password_hash),
             "lime-config",
             "lime-apply",
             "/etc/init.d/network restart",
             "wifi reload",
+            'if [ -x /usr/sbin/picot-radio-recovery ] && [ -x /etc/init.d/picot-radio-recovery ]; then',
+            "    /etc/init.d/picot-radio-recovery enable",
+            "    /etc/init.d/picot-radio-recovery restart",
+            "fi",
             'echo "LibreMesh Wi-Fi configuration applied."',
             "",
         ]
@@ -840,6 +1076,10 @@ def build_local_image(
     repositories: dict[str, str],
     main_key: str,
     mesh_key: str,
+    hostname: str,
+    admin_password_hash: str,
+    fix_files: list[tuple[Path, Path]],
+    custom_defaults: str | None,
 ) -> Path:
     if not shutil.which("gawk"):
         raise DeployError(
@@ -885,21 +1125,48 @@ def build_local_image(
 
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="libremesh-pass-files-") as files_dir:
-        defaults_dir = Path(files_dir) / "etc" / "uci-defaults"
-        defaults_dir.mkdir(parents=True)
-        defaults_script = defaults_dir / "90zz-lime-wifi"
-        defaults_script.write_text(
-            build_lime_wifi_defaults(main_key, mesh_key), encoding="ascii"
-        )
-        defaults_script.chmod(0o700)
-        recovery_dir = Path(files_dir) / "usr" / "sbin"
-        recovery_dir.mkdir(parents=True)
-        recovery_script = recovery_dir / "picot-wifi-configure"
-        recovery_script.write_text(
-            build_lime_wifi_recovery(main_key, mesh_key), encoding="ascii"
-        )
-        recovery_script.chmod(0o700)
+    fix_metadata = []
+    with tempfile.TemporaryDirectory(prefix="libremesh-image-files-") as files_dir:
+        overlay = Path(files_dir)
+        for source, relative in fix_files:
+            destination = overlay / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+            fix_metadata.append({
+                "path": "/" + relative.as_posix(),
+                "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+            })
+
+        if has_radio_recovery(device, fix_files):
+            link = overlay / RADIO_RECOVERY_LINK
+            if link.exists() or link.is_symlink():
+                raise DeployError(f"Model fix conflicts with generated image file: /{RADIO_RECOVERY_LINK}")
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to("../init.d/picot-radio-recovery")
+            fix_metadata.append({
+                "path": "/" + RADIO_RECOVERY_LINK.as_posix(),
+                "symlink": "../init.d/picot-radio-recovery",
+            })
+
+        def write_generated(relative: str, content: str) -> None:
+            destination = overlay / relative
+            if destination.exists() or destination.is_symlink():
+                raise DeployError(f"Model fix conflicts with generated image file: /{relative}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+            destination.chmod(0o700)
+
+        if args.inject_pass:
+            write_generated(
+                "etc/uci-defaults/90zz-lime-wifi",
+                build_lime_wifi_defaults(main_key, mesh_key, hostname, admin_password_hash),
+            )
+            write_generated(
+                "usr/sbin/autoadvancedlimeconfig-configure",
+                build_lime_wifi_recovery(main_key, mesh_key, hostname, admin_password_hash),
+            )
+        if custom_defaults is not None:
+            write_generated("etc/uci-defaults/99-custom-defaults", custom_defaults)
         command = [
             "make",
             "-j2",
@@ -909,7 +1176,11 @@ def build_local_image(
             f"FILES={files_dir}",
         ]
         print("Building locally with the matching OpenWrt ImageBuilder.")
-        print("Wi-Fi and mesh credentials stay local; do not share the resulting image.")
+        print("Custom image files stay local; do not share sensitive images.")
+        if args.inject_pass:
+            print("Wi-Fi and mesh credentials stay local; do not share the resulting image.")
+            if admin_password_hash:
+                print("The OpenWrt root password is embedded as a hash.")
         try:
             result = subprocess.run(
                 command,
@@ -923,7 +1194,7 @@ def build_local_image(
             raise DeployError("Local ImageBuilder timed out") from error
         if result.returncode:
             details = result.stdout + "\n" + result.stderr
-            for secret in (main_key, mesh_key):
+            for secret in (main_key, mesh_key, admin_password_hash):
                 if secret:
                     details = details.replace(secret, "[redacted]")
             raise DeployError(
@@ -933,14 +1204,20 @@ def build_local_image(
 
     target_name, subtarget = device["target"].split("/", 1)
     image_dir = builder / "bin" / "targets" / target_name / subtarget
-    candidates = sorted(image_dir.glob(f"*{device['profile']}*sysupgrade.bin"))
+    candidates = sorted(
+        path
+        for path in image_dir.glob(f"*{device['profile']}*sysupgrade.*")
+        if path.suffix in (".bin", ".itb")
+    )
     if len(candidates) != 1:
         raise DeployError(
             f"Expected one local sysupgrade image for {device['profile']}, "
             f"found {len(candidates)} in {image_dir}"
         )
     image_name = candidates[0].name
-    output = output_dir / f"{image_name.removesuffix('.bin')}-with-pass.bin"
+    suffix = candidates[0].suffix
+    label = "with-pass" if args.inject_pass else "custom"
+    output = output_dir / f"{image_name.removesuffix(suffix)}-{label}{suffix}"
     temporary = output.with_suffix(output.suffix + ".part")
     shutil.copyfile(candidates[0], temporary)
     temporary.chmod(0o600)
@@ -957,15 +1234,21 @@ def build_local_image(
         "image": output.name,
         "sha256": digest,
         "build_method": "local ImageBuilder",
-        "credentials_embedded": True,
+        "credentials_embedded": bool(args.inject_pass),
+        "model_fixes": fix_metadata,
+        "custom_defaults_sha256": (
+            hashlib.sha256(custom_defaults.encode("utf-8")).hexdigest()
+            if custom_defaults is not None else None
+        ),
         "imagebuilder_url": imagebuilder_url,
     }
     metadata_path = output_dir / f"{output.name}.build.json"
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     metadata_path.chmod(0o600)
-    print(f"Built local image with first-boot LibreMesh Wi-Fi settings: {output}")
+    print(f"Built local image: {output}")
     print(f"SHA-256: {digest}")
-    print("The image contains readable network credentials; keep it private.")
+    if args.inject_pass:
+        print("The image contains readable network credentials; keep it private.")
     return output
 
 
@@ -1621,22 +1904,18 @@ def stage_image(args: argparse.Namespace, image_path: Path) -> None:
             print(f"Type exactly '{confirmation}' to continue:")
             if input("> ").strip() != confirmation:
                 raise DeployError("Flash cancelled; staged files were left in place")
-            remote_flash = (
-                "nohup sh -c "
-                + shlex.quote(f"sleep 2; exec sysupgrade -c -v {remote_image}")
-                + " >/tmp/libremesh-sysupgrade.log 2>&1 </dev/null &"
-            )
-            ssh(args.host, remote_flash)
-            print("Upgrade started. Reconnect after the device reboots.")
+            ssh(args.host, sysupgrade_background_command(remote_image))
+            print("Upgrade launch requested. Verify the reboot and inspect "
+                  "/tmp/libremesh-sysupgrade.log if it does not happen.")
     finally:
         if backup_path:
             backup_path.unlink(missing_ok=True)
 
 
-def add_device_option(parser: argparse.ArgumentParser) -> None:
+def add_device_option(parser: argparse.ArgumentParser, required: bool = True) -> None:
     parser.add_argument(
         "--device",
-        required=True,
+        required=required,
         metavar="DEVICE",
         help="OpenWrt board name (e.g. aruba,ap-303), Selector profile id "
         "(aruba_ap-303), or shortcut: " + ", ".join(sorted(DEVICES)),
@@ -1669,12 +1948,19 @@ def add_package_options(parser: argparse.ArgumentParser) -> None:
 
 
 def add_build_options(parser: argparse.ArgumentParser) -> None:
-    add_device_option(parser)
+    add_device_option(parser, required=False)
+    parser.add_argument(
+        "--list-devices",
+        nargs="*",
+        metavar="SEARCH",
+        help="List Selector device ids matching all search words (e.g. "
+        "redmi ax6000; all if none given) and exit",
+    )
     parser.add_argument(
         "--inject-pass",
         action="store_true",
-        help="Embed the Aruba/PICOT0 Wi-Fi and mesh keys from the private .pass "
-        "using a local ImageBuilder; secrets are not sent to ASU",
+        help="Use shared Wi-Fi, mesh, hostname and optional root-password fields "
+        "from .pass with a local ImageBuilder; values are not sent to ASU",
     )
     parser.add_argument(
         "--pass-file",
@@ -1686,6 +1972,11 @@ def add_build_options(parser: argparse.ArgumentParser) -> None:
         "--imagebuilder-dir",
         type=Path,
         help="Use an already extracted, matching ImageBuilder instead of downloading it",
+    )
+    parser.add_argument(
+        "--fixes-dir",
+        type=Path,
+        help="Use an alternate model fixes directory instead of the repository's fixes/",
     )
     parser.add_argument(
         "--target",
@@ -1712,7 +2003,7 @@ def add_build_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--uci-defaults",
-        help="Optional first-boot UCI-defaults script sent to the Selector build",
+        help="Optional first-boot UCI-defaults script embedded by local ImageBuilder",
     )
     parser.add_argument(
         "--build-timeout",
@@ -1887,6 +2178,12 @@ def main() -> int:
                 "preserves the current config. Build and stage the image, then install "
                 "it with config reset using local recovery access."
             )
+        if args.command in ("build", "deploy"):
+            if args.list_devices is not None:
+                list_devices(args)
+                return 0
+            if not args.device:
+                parser.error("--device is required (use --list-devices SEARCH to find it)")
         if args.command == "build":
             build_image(args)
         elif args.command == "stage":

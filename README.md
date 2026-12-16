@@ -5,6 +5,11 @@ contains existing device configuration backups, firmware images and notes,
 plus a script for requesting current customized LibreMesh firmware and staging
 it on a device with a configuration rollback available.
 
+> **Alpha software:** selected fleet UI, firmware and radio-recovery features
+> have been tested on live hardware, but remain experimental. They may
+> disconnect nodes or fail to recover automatically. Test one pilot first and
+> keep independent recovery access; live testing is not a guarantee of reliability.
+
 > **VLAN support is optional and is not active on the devices yet.** The
 > `vlans` command can apply it to one explicitly selected node at a time, with
 > an automatic rollback timer. Existing nodes and the main network remain
@@ -27,10 +32,14 @@ it on a device with a configuration rollback available.
 | File or directory | Purpose |
 |---|---|
 | `deploy-libremesh.py` | Requests Selector/ASU images, verifies SHA-256, checks device board identity, stages rollback files, tests image compatibility, and optionally starts sysupgrade. |
+| `fleet-libremesh.py` | Experimental controller for firmware and coordinated configuration changes on multiple nodes. |
+| `fleet-config-ui.py`, `fleet_archive.py` | Local backup comparison, per-node dry run, and experimental staged fleet deployment. |
+| `picot-config-sync`, `picot-config-recovery` | On-node configuration staging, timed rollback, and boot recovery helpers installed by the fleet controller. |
+| `fleet-inventory.example.json`, `fleet-changes/*.example.json` | Illustrative fleet inventory and change templates; replace values before use. |
 | `restore-libremesh-config.sh` | On-device interactive restore for the saved PICOT0 config or the device's captured pre-upgrade config. |
 | `apply-libremesh-vlans.sh` | Applies or removes managed VLAN UCI sections on a device with a timed rollback and explicit confirmation. |
 | `picot-vlan-recovery` | Boot-time recovery hook; restores a pending transaction before network startup if the node reboots. |
-| `.pass.example` | Credential-file template; private `.pass` is ignored by Git and supplies VLAN SSID keys. |
+| `.pass.example` | Credential-file template; private `.pass` is ignored by Git and supplies shared Wi-Fi/mesh keys, AP hostname, optional root password, and VLAN SSID keys. |
 | `vlan-configs/*.example` | Inactive UCI templates. Set per-node role/radios/SSIDs here; Wi-Fi keys stay in `.pass`. |
 | `firmware-selector-packages.txt` | Extra OpenWrt packages to request by default. |
 | `backup-PICOT0-2026-10-30/` | Saved PICOT0 `/etc` backup, including `etc/config`. It is the source of the PICOT0-specific rollback archive. |
@@ -69,6 +78,13 @@ role** (any device with an uplink can be a WAN node). `--device` accepts:
 - an OpenWrt board name, as shown by `ubus call system board` (`aruba,ap-303`),
 - a Firmware Selector profile id (`aruba_ap-303`), or
 - the shortcuts `redmi-ax6000-ubootmod` and `aruba-ap-303`.
+
+Not sure of the exact name? Search the current release's profile list (all
+words must match the id, vendor or model); use the first column as `--device`:
+
+```sh
+python3 deploy-libremesh.py build --list-devices redmi ax6000
+```
 
 The build target (e.g. `ipq40xx/generic`) is discovered from the Selector; add
 `--target` only if a profile exists for several targets. The board check on the
@@ -156,14 +172,17 @@ this VLAN change alone and must be verified before relying on it.
 
 The templates in `vlan-configs/` are disabled and contain no Wi-Fi keys.
 The private `.pass` file contains equipment credentials and is excluded from
-Git. Current PICOT0 Wi-Fi/mesh keys were copied into it from the saved config;
-the backups themselves remain unchanged. It has fields for other device
-credentials and the new VLAN SSID keys; blank values must be filled locally.
+Git. `MAIN_WIFI_KEY` and `MESH_WIFI_KEY` are shared by Aruba and Redmi builds;
+the current PICOT0 values were copied from the saved config, and the backups
+remain unchanged. Set `AP_HOSTNAME` to the LibreMesh hostname template for
+these nodes. The template's current value, `PICOT-ap-%M4%M5%M6`, gives each
+node a MAC-derived name. The file also has VLAN SSID keys; fill those locally.
+`OPENWRT_ADMIN_PASSWORD` is an optional shared root password for locally built
+images; leave it blank to keep the root password unchanged.
 The VLAN deployer requires
 `IOT_WIFI_KEY` and `GUEST_WIFI_KEY`, each 8–63 printable ASCII characters.
 Use the same value per SSID across APs if clients should roam. The router
-admin password fields are not used by deployment; SSH uses public-key
-authentication and strict host-key checking.
+deployment commands still use SSH keys and strict host-key checking.
 
 The local `.pass` file is already created. If it is missing, initialize it
 from the template and restrict access:
@@ -618,7 +637,8 @@ not a substitute for a known reachable mesh address.
    substitutions (including the Selector's ath10k changes for Aruba).
 5. Adds the editable packages in `firmware-selector-packages.txt` and any
    command-line packages.
-6. Requests the custom image from the Selector's configured ASU build service.
+6. Requests the image from the Selector's ASU build service, or builds locally
+   when private credentials, model fixes or custom defaults are included.
 7. Downloads the sysupgrade image and verifies the returned SHA-256.
 
 There was no separate saved Selector parameter file in this directory. The
@@ -699,6 +719,81 @@ The image and a `.build.json` metadata file are written under
 `firmware-output/`. The version in the example is illustrative; check Selector
 availability before pinning an old release.
 
+#### Per-model fixes
+
+Place files in `fixes/<target>/<subtarget>/<profile>/files/` to embed them
+automatically in matching firmware builds. For example, the Aruba AP-303
+directory is `fixes/ipq40xx/generic/aruba_ap-303/files/`. Redmi AX6000 ubootmod
+uses `fixes/mediatek/filogic/xiaomi_redmi-router-ax6000-ubootmod/files/`.
+The dry run lists matching paths; other models are unaffected. See
+[fixes/README.md](fixes/README.md) for safety and upgrade limitations.
+
+The `fixes/` directory is **not Git-ignored**; keep credentials and sensitive
+configuration outside the repository. To use a private directory with the
+same structure instead, pass `--fixes-dir /path/to/private-fixes` to `build`,
+`deploy`, or `fleet-libremesh.py firmware`. The selected directory replaces
+the default rather than merging with it, so it must contain all desired fixes.
+
+Overlays are built locally with ImageBuilder, not sent to ASU. GNU `gawk` and
+a matching ImageBuilder are required, as with
+`--inject-pass`. The build metadata records the embedded file paths and
+SHA-256 hashes. Embedding a file does not itself activate a fix; saved
+configuration may override image files during a configuration-preserving
+upgrade. The AP-303 overlay includes the experimental radio watchdog described
+below; test it on one node before wider deployment.
+
+#### AP-303 radio recovery
+
+AP-303 builds using the repository's default model fixes include an enabled
+`picot-radio-recovery` service and `/etc/config/picot-radio-recovery`. It
+monitors only the observed `radio0`/`wlan0-mesh_17` path. When an established
+mesh peer exists and Babel has selected that interface as the default route,
+it maps the IPv4 next hop to its established mesh peer and probes that peer's
+IPv6 link-local address and two public IP addresses every 30 seconds. After
+three failed checks against the same next hop, with no more than ten minutes
+between failures, it restarts **only radio0**. Checks on another selected
+route do not erase the failures, but no restart happens while that route is
+selected. A successful check, loss of all established peers, or a ten-minute
+gap resets the failure count. There is a 30-minute cooldown and a limit
+of four restart attempts per boot. A stop or failed restart triggers a
+best-effort attempt to bring the radio back up.
+
+The checks cannot distinguish every failed peer or upstream outage from a
+radio fault, and restarting interrupts 2.4 GHz clients and mesh links. This is
+an experimental recovery, not a proven fix for the underlying driver or peer
+problem. It does nothing without an established peer or a selected Babel
+default via `wlan0-mesh_17`, and does not monitor the 5 GHz radio. If Babel
+has switched to another route, the faulty link may remain undetected. The
+watchdog also declines to restart if it cannot map the next hop to an
+established IPv6 peer, for example if there is no usable neighbor entry and
+no mapping cached since boot. The public ICMP probes can be filtered, and
+rebooting resets the attempt limit.
+Review logs with `logread -e picot-radio-recovery`.
+
+To disable it persistently, run `uci set picot-radio-recovery.settings.enabled=0`,
+`uci commit picot-radio-recovery`, and `/etc/init.d/picot-radio-recovery stop`.
+Set `enabled` to `1`, commit, and start the service to re-enable it. The image
+contains a boot service link; the generated configure command also enables and
+starts the service if present, but respects the UCI `enabled` setting.
+An external `--fixes-dir` replaces these files, and prebuilt images are
+unchanged. An AP-303 image was built and its watchdog files and boot link
+inspected. The radio recovery workaround has also been reported working on
+live AP-303 hardware. It remains alpha and is not a proven fix for the
+underlying fault; configuration retention across upgrades is not guaranteed.
+
+To install the workaround without flashing firmware, use **Dry run AP-303
+workaround** in the fleet UI after selecting AP-303 nodes. The dry run verifies
+each node's live board and hostname and prepares the three files for review.
+Confirm with **Deploy selected changes** and `DEPLOY`. Existing
+`/etc/config/picot-radio-recovery` settings are preserved; the service and
+executable are replaced. After the file transaction is confirmed, the UI
+enables and restarts the service on nodes whose existing setting is enabled,
+and reports nodes where it is disabled. Service activation is not automatically
+rolled back: if it fails, inspect the reported nodes and start or repair the
+service manually. A successful restart command does not prove that the watchdog
+remains healthy; check its status and `logread -e picot-radio-recovery`.
+Do not run concurrent fleet changes, and use independent recovery access.
+
 #### Embed Wi-Fi and mesh credentials locally
 
 To include the saved Aruba Wi-Fi and mesh credentials in a first-boot setup,
@@ -710,12 +805,22 @@ python3 deploy-libremesh.py build \
   --inject-pass
 ```
 
-This reads `ARUBA_MAIN_WIFI_KEY` and `ARUBA_MESH_KEY` from the private `.pass`
-file, then uses the matching OpenWrt ImageBuilder on this computer. The
-ImageBuilder is downloaded from the OpenWrt release site and cached under
-`~/.cache/libremesh-deploy/`; the credentials are not sent to Selector/ASU.
+This reads the shared `MAIN_WIFI_KEY`, `MESH_WIFI_KEY`, and `AP_HOSTNAME` from
+the private `.pass` file, then uses the matching OpenWrt ImageBuilder on this
+computer. The same credential fields are used for all profiles supported by local
+credential injection.
+The ImageBuilder is downloaded from the OpenWrt release site and cached under
+`~/.cache/libremesh-deploy/`; the values are not sent to Selector/ASU.
 Install GNU `gawk` if the local build reports it missing. An already extracted
 matching ImageBuilder can be selected with `--imagebuilder-dir PATH`.
+
+Optionally set `OPENWRT_ADMIN_PASSWORD` in `.pass` to set the device's root
+password. This shared field applies to every device supported by the local
+credential-injection path. Use 8–128 printable ASCII characters; leave it
+blank to leave the root password unchanged. The build hashes it locally with
+SHA-512 crypt and embeds only the hash in the first-boot and recovery scripts.
+The plain password is not sent to Selector/ASU. This does not enable SSH
+password authentication; deployment continues to use SSH keys.
 
 The resulting sysupgrade image contains the credentials in readable form and
 is written owner-only under `firmware-output/`; do not commit, publish, or
@@ -729,16 +834,18 @@ is available. This does not guarantee Aruba radio or Ethernet behavior, which
 still needs a device pilot.
 
 The image also includes a root-only recovery command at
-`/usr/sbin/picot-wifi-configure`. If the device boots but the first-boot
-settings did not take effect, run it from a root SSH or serial-console session.
-It asks for `APPLY`, backs up the current `lime-node`, `network`, and `wireless`
-UCI files under `/root/`, sets the same hostname and Wi-Fi/mesh settings, then
-regenerates and applies LibreMesh configuration. The network restart may
-disconnect your session; use local recovery access.
+`/usr/sbin/autoadvancedlimeconfig-configure`. If the device boots but the
+first-boot settings did not take effect, run it from a root SSH or
+serial-console session. It asks for `APPLY`, backs up the current `lime-node`,
+`network`, and `wireless` UCI files under `/root/`, sets the same hostname and
+Wi-Fi/mesh settings, then regenerates and applies LibreMesh configuration. If
+an admin password is configured, it also backs up `/etc/shadow` and updates
+the root password. The network restart may disconnect your session; use local
+recovery access.
 This recovery command is only present in the rebuilt credentialed image.
 
-The build command can optionally send a first-boot UCI-defaults script to the
-Selector:
+The build command can optionally embed a first-boot UCI-defaults script using
+the local ImageBuilder:
 
 ```sh
 python3 deploy-libremesh.py build \
@@ -746,10 +853,10 @@ python3 deploy-libremesh.py build \
   --uci-defaults ./reviewed-firstboot.sh
 ```
 
-That script will execute on the device as part of first boot. Do not use
-unreviewed scripts here. Its contents are sent to the remote Selector/ASU
-service; never put credentials in this script. The deployment script does not
-provide an automatic firstboot VLAN conversion.
+That script is intended to execute on a clean first boot; it is not guaranteed
+to run when existing configuration is preserved. Do not use unreviewed
+scripts here. Its contents remain local and are not sent to Selector/ASU.
+The deployment script does not provide an automatic firstboot VLAN conversion.
 
 ### 3. Stage the image without flashing (recommended first device step)
 
@@ -974,6 +1081,299 @@ Try the local Ethernet management address and wait for mesh convergence. If
 the device does not boot or cannot be reached, use local/serial recovery. The
 configuration restore command is not a substitute for firmware recovery.
 
+## Fleet upgrades (experimental)
+
+### Backup comparison and fleet deployment
+
+Run `python3 fleet-config-ui.py` on the controller and open the printed local
+URL. Upload an original router backup and an edited copy, and/or enter
+comma-separated package names. The page lists changed regular files under
+`/etc`, `/usr/sbin` and `/opt`, their permissions, and line counts without
+displaying file contents. To review a new tool, add it under `usr/sbin/` or
+`opt/` in the edited archive and set its executable permissions before
+repacking. Other paths, including `/usr/bin`, are not included. OpenWrt backups
+do not necessarily contain `/usr/sbin` or `/opt` by default. Backups remain in
+the local process/browser memory and are not written into the repository.
+The URL contains an access token; do not share it. The interface listens only
+on `127.0.0.1`.
+
+Alternatively, leave the original backup empty and upload a single `.tar.gz`
+fix archive as the edited file. Its paths must be relative to the router root,
+such as `etc/init.d/example` and `usr/sbin/example`; select the files to deploy.
+Existing regular files are replaced with the archive content and permissions.
+This replacement also applies to files added by a two-backup comparison;
+modifications and deletions still use the existing conflict checks. The dry run
+lists per-node add/modify actions before confirmation, and deployment checks
+that the target files have not changed since preflight.
+
+For a single fix archive, selected executable files directly under
+`etc/init.d/` are enabled and restarted after the file transaction is confirmed.
+Non-executable init scripts are rejected. Service actions are not automatically
+rolled back; if activation fails, the UI reports the completed and remaining
+actions and the change ID. Verify service status and logs manually. A service's
+own configuration may still prevent it from running. Back up node-specific
+settings before replacing them and only upload trusted archives: service scripts
+execute as root.
+
+The UI queries nodes over SSH for their live OpenWrt model and board ID.
+Automatic mesh discovery is enabled by default. It reads LibreMesh shared DNS
+records from a reachable inventory node, or from the optional mesh seed SSH
+host. The inventory field is filled automatically only if
+`fleet-inventory.json` exists in the controller's current directory. To use
+only a seed without an inventory, leave the inventory field empty and enter
+its SSH host (for example `root@10.100.159.52`). The seed's own hostname
+must be present in shared DNS unless its identity mismatch was explicitly
+approved locally. The seed can use SSH keys or the shared
+`FLEET_SSH_PASSWORD`; an explicit seed uses the node-specific password key
+`FLEET_SSH_PASSWORD_MESH_SEED` if configured.
+
+Shared DNS can include clients as well as routers. Each candidate must accept
+SSH, report a matching hostname and OpenWrt board, and have `lime-config`
+installed before it is added to the targets, unless a hostname mismatch is
+explicitly approved as described below. Unverified candidates are listed
+with their errors and excluded, including routers whose SSH host keys have not
+been verified or credentials are unavailable. Verify host keys by a trusted
+method and add them to the controller's known hosts; discovery never accepts
+unknown keys. Disable discovery to use only the inventory.
+
+For a discovered router with a hostname mismatch, **Review identity** displays
+the shared DNS name, IP, live hostname, board and authenticated SSH host-key
+fingerprint. Independently verify the key and device identity before typing
+the displayed `ACCEPT` confirmation. The UI then approves that exact mapping
+locally; it does **not** rename the router or change shared DNS. The old DNS
+name remains the node-selection name until DNS is corrected. Approvals are
+stored in the private, Git-ignored `fleet-discovery-approvals.json` in the
+controller's working directory. Delete that file to revoke all such approvals.
+The UI rechecks the trusted SSH key, hostname and board during discovery and
+before deployment; a changed or revoked identity is excluded. Already running
+operations are not cancelled by deleting the file.
+Identity approval has been reported working on live AP-303 hardware; it
+remains an alpha feature.
+
+Discovery depends on the seed's current
+`/tmp/hosts/shared-state-dnsmasq_hosts`, which can be stale or incomplete;
+it cannot guarantee detection of every mesh member. It does not scan the
+entire subnet or prove deployment health. Use **Refresh available nodes** to query
+again. The dry run performs discovery again and reports its exact target list
+and the names and errors of excluded candidates; review both before confirming
+a deployment.
+
+Choose **All inventory and discovered routers** (the default), **Node names**, or **Models**.
+For node names and models, enter exact comma-separated values shown in the
+table, for example `ap-1, ap-2` or
+`aruba_ap-303, xiaomi_redmi-router-ax6000-ubootmod`. Model selection uses the
+displayed model ID derived from the live board ID, not the inventory's
+`device` field. Model targeting fails if any inventory node cannot be
+identified, so an unavailable matching node is not silently omitted. To
+target a partial fleet, explicitly select node names instead. Unknown,
+duplicate, or empty entries are rejected. Only the selected nodes are
+preflighted and deployed; their peer health checks likewise cover only the
+selected nodes. Model-targeted nodes are checked again before deployment, and
+a changed or unavailable board invalidates the plan. Discovered targets also
+have their hostname checked again before deployment.
+
+#### Firmware images in the UI
+
+The **Firmware upgrade** section accepts one `.bin` or `.itb` sysupgrade
+image, up to 128 MiB, for the current target selection. Every selected node
+must report the same live board model; use model or node-name targeting for
+mixed fleets. The image must be obtained from a trusted source and be the
+correct sysupgrade image for that exact board and hardware variant. A
+successful device compatibility test does not authenticate its origin.
+An AP-303 firmware upgrade to OpenWrt 25.12.6 was observed on live hardware,
+followed by successful basic connectivity checks. This limited test does not
+prove exact-image installation, configuration retention, or fleet-wide safety.
+
+**Check firmware on selected nodes** uploads the image and a temporary health
+helper to each target, verifies the image's transfer SHA-256, runs
+`sysupgrade -T`, and removes the temporary files. It does not flash, but it
+does use router `/tmp` storage and can fail if there is insufficient space.
+Each target also needs `flock` and must have no pending fleet configuration.
+It checks mesh health against the selected nodes only. The check displays the
+selected nodes, board, SHA-256, pilot, and any excluded discovery candidates;
+the confirmation identifies the nodes about to be flashed and excluded
+candidates. Review them carefully.
+
+Type `FLASH PILOT` to upgrade the pilot. The UI checks the board, hostname,
+health, checksum and image again before flashing, then waits for a new boot
+ID and healthy connectivity. If the selection includes more nodes, a separate
+`FLASH REMAINING` confirmation is required; remaining nodes are flashed one at
+a time, stopping at the first failure. Inventory canary nodes are ordered
+first and inventory gateways last; auto-discovered nodes do not have those
+inventory roles. Plans expire after 10 minutes, including the continuation
+plan after a successful pilot. A failed or uncertain flash requires manual
+inspection before retrying.
+
+Firmware uses `sysupgrade -c` to retain configuration, but retained settings
+may not work on the new release. Firmware can brick a router and is **not**
+automatically rolled back. Have independent recovery access; do not run
+concurrent fleet changes or upgrades. A changed boot ID and passing health
+checks do not prove that the intended firmware was installed. Verify the
+running firmware manually, particularly on the pilot before continuing.
+The UI does not verify firmware
+signatures or guarantee that all mesh members were discovered.
+
+Select files and/or packages and an inventory, then choose **Dry run against
+nodes**. For package-only deployments, entering package names enables the
+dry run immediately; no backups or comparison step are needed. The dry run fetches
+current files over SSH and checks whether each change can be merged without
+overwriting per-node differences. Every node needs a valid, distinct `mesh_ip`.
+Changed symlinks and special files are rejected.
+
+The dry run detects `apk` (OpenWrt 25.12+) or `opkg` on each node. APK
+simulates dependency resolution against cached indexes; OPKG checks requested
+package metadata only, **not dependencies**, because its no-action install
+cannot reliably simulate a new download. Update indexes beforehand using
+`apk update` or `opkg update` on each node if necessary. The dry run does not
+install packages, validate UCI syntax, check connectivity to repositories, or
+check node health.
+
+After a successful dry run, choose **Deploy selected changes** and type
+`DEPLOY` to confirm. The controller checks package availability and node
+health, installs requested packages sequentially, stages files on every node,
+then schedules the rollout. Target files are checked again before apply;
+stale files abort the change. The nodes must have `flock`, and the current
+file and UCI helpers serialize operations using a shared lock. Do not run
+older controller/helper versions concurrently. Changes under `/etc/config`
+are checked for UCI syntax during staging, not during the dry run.
+
+Each node's package manager automatically resolves and retrieves required
+dependencies from its configured repositories. Installation fails if it
+cannot obtain them; OPKG's dry run does not detect every such failure.
+
+**Package installation is not rolled back**, including dependencies, upgrades
+and package scripts. A failure or timeout may leave a partially installed or
+still-running operation; the error identifies attempted and completed nodes.
+Package scripts can change configuration or connectivity before file staging.
+If they change a selected file, staging rejects the stale preimage; run a new
+dry run after examining the node.
+
+Files retain their selected modes; modifications also preserve the existing
+node's ownership. A watchdog and boot recovery restore pending, unconfirmed
+changes. Scheduling and confirmation are **best effort, not atomic**: a
+partial confirmation or an unreachable node can leave different states and
+require manual recovery. Health checks require peer pings and, where its init
+script exists, Babel; they do not prove routing convergence or validate a
+different routing protocol. `Reload configuration` calls OpenWrt
+`reload_config`; `Write files only` requires separate activation as needed.
+The helper retains staged files and rollback snapshots on each node under
+root-only `/root/libremesh-failsafe`; treat them as sensitive.
+
+Three isolated QEMU nodes passed deployment, stale-target, locking, watchdog
+and reboot-recovery scenarios. A mixed APK/OPKG QEMU fleet passed package-only,
+combined and partial-failure tests. This does not prove safety on physical
+devices. The separate UCI-only controller
+rolls back `/etc/config`, not arbitrary files under `/etc`, `/usr/sbin` or
+`/opt`.
+
+**Do not use this controller on a production fleet without a successful
+hardware pilot and independent recovery access to every node.** QEMU cannot
+prove real Wi-Fi connectivity, firmware recovery, or atomic fleet-wide
+changes. Keep a verified configuration backup and a local/serial recovery
+path. In particular, automatic firmware rollback is not provided.
+
+The controller supports:
+
+- `firmware`: build or supply one image per device profile, then upgrade
+  nodes sequentially with `sysupgrade -c`, checking health and stopping on
+  failure. Canary nodes go first, ordinary nodes next, and gateways last
+  (do not mark a gateway as a canary if it must remain last).
+- `config-safe`: stage UCI changes on all affected nodes, then apply and
+  confirm each node sequentially with a timed rollback. An allowlist guard
+  is only a heuristic, not proof that a change cannot disrupt connectivity.
+- `config-breaking`: stage on all affected nodes, measure clock offsets, arm
+  a scheduled apply, and check health before confirming. This is
+  **best-effort synchronization, not an atomic transaction**. Failures
+  during arming or confirmation can result in different node states; check
+  every node and be ready to recover it locally.
+
+### Prepare an inventory and access
+
+Copy `fleet-inventory.example.json` to `fleet-inventory.json` and edit the
+copy. Each node needs a unique `name` and SSH `host`; specify the exact
+OpenWrt `device` profile for firmware upgrades, `role` (`node` or `gateway`),
+optional `canary`, and a reachable `mesh_ip` for peer checks. Obtain device
+profile IDs with `python3 deploy-libremesh.py build --list-devices`.
+Missing `mesh_ip` values are omitted from checks, so include one for **every**
+node if peer reachability matters. The controller checks only the selected
+inventory nodes and only applies a change to nodes with UCI lines.
+
+Configure SSH keys and verify each host key beforehand; strict host-key
+checking is enabled. If SSH passwords are needed, copy `.pass.example` to
+`.pass`, make it mode 600, and set `FLEET_SSH_PASSWORD` or the per-node
+`FLEET_SSH_PASSWORD_<NODE>` override. The suffix is the node name uppercased
+with non-alphanumeric characters replaced by underscores. Password-based
+SSH requires `sshpass`; otherwise SSH keys are used. Firmware board checks
+currently use the deploy tool's key-based SSH path even when a fleet password
+is configured, so password-only firmware access is not supported.
+
+`.pass` is not interpolated into UCI change files: if a configuration change
+needs a secret, arrange it privately and protect the change file itself.
+Dry-run prints UCI lines, and validation errors can print them too; avoid
+exposing terminal output. Git ignores the default `fleet-inventory.json`,
+non-example files directly under `fleet-changes/`, `fleet-backups/`,
+`fleet-logs/`, and `firmware-output/`. **Other paths and names are not
+automatically private.** Use `git check-ignore -v PATH`, verify `git status`
+before committing, and protect backups and custom paths separately. Set
+`umask 077` before creating private files or running backups; Git ignore is
+not access control.
+
+### Configuration changes
+
+Copy an example to an ignored name, for example
+`cp fleet-changes/safe.example.json fleet-changes/my-change.json`, then edit
+it for the actual nodes. Change JSON contains `kind`, an `apply` mode
+(`lime`, `reload`, or `none`), a common `uci` list of UCI batch commands,
+and optionally `node_uci`, mapping node names to additional command lists.
+`lime` runs `lime-config` and `lime-apply`; `reload` invokes
+`reload_config`; `none` only commits UCI changes. Select the appropriate
+mode and verify the resulting services; examples are not production
+configuration.
+
+```sh
+python3 fleet-libremesh.py backup
+python3 fleet-libremesh.py config fleet-changes/my-change.json --dry-run
+python3 fleet-libremesh.py config fleet-changes/my-change.json --id change-001
+python3 fleet-libremesh.py status
+```
+
+By default the controller reads `fleet-inventory.json` in the current
+directory; use `--inventory PATH` to select another. Repeat `--node NAME` to
+limit a command, but doing so excludes other nodes from the staging and
+health gates. `--window` sets the rollback timeout (default 600 seconds);
+`--lead` sets the breaking-change scheduling delay (default 45 seconds).
+`--force` bypasses preflight health failures and `--no-safety-guard` bypasses
+the safe-change guard; neither makes a change safe.
+
+On each affected node the controller installs `picot-config-sync` and enables
+`picot-config-recovery`. A staged change is tested against a scratch copy of
+UCI configuration. Before applying, the node saves `/etc/config` under
+`/root/libremesh-failsafe/`; a watchdog restores it if the change is not
+confirmed before its deadline, and the recovery hook attempts restoration
+on reboot. Snapshots contain secrets. A pending change can be rolled back
+with `python3 fleet-libremesh.py rollback change-001` or, locally on a node,
+`/usr/sbin/picot-config-sync rollback change-001`. Rollback only works while
+the change is pending, not after confirmation. A partial confirmation may
+leave confirmed nodes on the new config while other nodes revert; inspect
+all nodes and use local recovery as needed.
+
+### Firmware
+
+```sh
+python3 fleet-libremesh.py firmware --dry-run
+python3 fleet-libremesh.py firmware --version VERSION
+# Or provide an image for every selected profile:
+python3 fleet-libremesh.py firmware --image 'DEVICE=/private/path/image.bin'
+```
+
+The controller asks for an explicit fleet confirmation, tests each uploaded
+image using `sysupgrade -T`, and stops when a node fails its checks. It
+preserves configuration via `sysupgrade -c`; this does not guarantee that an
+old configuration works with a new firmware release. Firmware may not be
+recoverable automatically. Test the exact board, image, SSH access and
+restore procedure on a pilot first. The backup command saves only
+`/etc/config`; it is not a full firmware backup.
+
 ## Emulator testbed (experimental)
 
 `emulator/lime_testbed.py` is an unprivileged QEMU/KVM harness (no root, no
@@ -989,18 +1389,46 @@ TAP devices) intended to test the scripts on several virtual nodes:
 - the serial console is driven directly, so no extra Python packages are
   needed. `emulator/images/` and `emulator/state/` are git-ignored.
 
-Status (2026-11-02): the complete QEMU suite passes on the x86/64 LibreMesh
-image. It verifies three-node mesh and failover, VXLAN package availability,
-overlay DHCP and reachability, VLAN apply/confirm/disable, explicit rollback,
-and automatic WAN promotion/demotion. The runner uses a separate ISP topology
-for autowan to avoid a management-network collision. Run it with
+The earlier QEMU suite reported passes for three-node mesh and failover,
+overlay reachability, VLAN apply/confirm/disable, explicit rollback, and
+automatic WAN promotion/demotion. **The reported ping-based mesh and
+reachability results are not reliable:** several checks suppress ping output
+and then check for empty output without checking the exit status. They must be
+rerun with corrected assertions before claiming connectivity or failover.
+The runner uses a separate ISP topology for autowan to avoid a
+management-network collision. Run it with
 `python3 emulator/run_scenarios.py --image /path/to/openwrt-x86-64.img`.
-Automatic timeout rollback, real Wi-Fi, and router hardware behavior remain
-untested. See the [test journal](./emulator/TEST-JOURNAL.md) for exact results.
+That older suite did not test automatic timeout rollback, real Wi-Fi, or
+router hardware behavior. See the [test journal](./emulator/TEST-JOURNAL.md)
+for exact results.
+
+The fleet-specific runners use isolated VM disks and SSH state:
+
+```sh
+python3 emulator/run_fleet_scenarios.py --image /path/to/libremesh-x86.img
+python3 emulator/run_fleet_file_scenarios.py --image /path/to/libremesh-x86.img
+python3 emulator/run_fleet_one_package_scenario.py --image /path/to/libremesh-25.12-x86.img
+python3 emulator/run_fleet_package_scenarios.py \
+  --apk-image /path/to/libremesh-25.12-x86.img \
+  --opkg-image /path/to/openwrt-24.10-x86.img
+```
+
+The package test downloads package indexes and installs packages in the
+disposable VMs; it requires internet access. These tests do not establish
+physical radio behavior or atomic fleet-wide deployment.
 
 The harness detaches management/mesh ports before assigning test addresses.
 Stock x86 images may bridge Ethernet ports into `br-lan`; do not assume port
 roles from their names.
+
+For the fleet controller, run
+`python3 emulator/run_fleet_scenarios.py --image /path/to/openwrt-x86-64.img`
+with a raw LibreMesh image. This separate three-node test uses isolated SSH
+state and verifies peer pings, a safe change, a scheduled change, rejection
+of an invalid UCI command, and watchdog rollback. The scheduled change uses
+`apply: none` and does not actually disrupt connectivity. It does not test
+firmware flashing, boot-time recovery, a failed arming or confirmation, or
+real hardware. See the [test journal](./emulator/TEST-JOURNAL.md) for results.
 
 Limits: there is no QEMU machine for the Aruba's IPQ40xx SoC, so the emulator
 cannot reproduce ath10k/mt7915 radios, real Wi-Fi mesh, DSA/switch port
