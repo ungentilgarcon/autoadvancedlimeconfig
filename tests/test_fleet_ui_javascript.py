@@ -7,6 +7,62 @@ from pathlib import Path
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for JavaScript UI tests")
 class PackageOnlyUiTests(unittest.TestCase):
+    def test_live_diff_review_selection_and_deployment_error(self):
+        spec = importlib.util.spec_from_file_location(
+            "fleet_config_ui_live_js", Path(__file__).resolve().parents[1] / "fleet-config-ui.py"
+        )
+        ui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ui)
+        script = ui.PAGE.decode().split("<script>", 1)[1].split("</script>", 1)[0]
+        harness = r"""
+const vm=require("node:vm"),assert=require("node:assert/strict");
+const script=require("node:fs").readFileSync(0,"utf8");
+class Element {
+ constructor(){this.listeners={};this.files=[];this.value="";this.disabled=false;this.children=[]}
+ addEventListener(name,fn){this.listeners[name]=fn}
+ fire(name){return this.listeners[name]?.({preventDefault(){}})}
+ replaceChildren(){this.children=[]}
+ append(...items){this.children.push(...items)}
+}
+const elements=Object.fromEntries(["form","status","dry","deploy","original","edited","packages","inventory",
+ "mode","results","refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
+ "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
+ "gateway-penalty","gateway-mode","gateway-check","live-source","live-scan","live-plan","live-status",
+ "live-results","live-select","live-deploy"].map(id=>[id,new Element()]));
+elements["live-source"].value="source";elements["target-mode"].value="all";
+let requests=[];
+const context={document:{getElementById:id=>elements[id],createElement:()=>new Element(),
+ querySelectorAll:selector=>elements["live-results"].children.map(row=>row.children[0])
+ .filter(input=>selector.includes(":checked")?input.checked:!input.disabled)},
+ fetch:async(path,options)=>{requests.push({path,payload:JSON.parse(options.body)});
+ const data=path==="live-scan"?{scan_id:"scan",skipped:[],excluded_candidates:[],differences:[
+  {id:"0",kind:"file",node:"target",name:"/etc/config/test"},
+  {id:"1",kind:"extra-package",node:"target",name:"keep"}]}:
+ path==="live-detail"?{diff:"+setting"}:
+ path==="live-plan"?{plan_id:"plan",nodes:["target"],actions:["target: file etc/config/test"]}:
+ {error:"failed safely"};
+ return {ok:path!=="deploy",json:async()=>data}},
+ prompt:()=>"DEPLOY"};
+vm.runInNewContext(script,context);
+(async()=>{
+ await elements["live-scan"].fire("click");
+ const [file,extra]=elements["live-results"].children;
+ assert.equal(file.children[0].disabled,true);
+ await file.children[2].fire("click");
+ assert.equal(file.children[0].disabled,false);
+ assert.equal(extra.children[0].disabled,true);
+ elements["live-select"].fire("click");
+ await elements["live-plan"].fire("click");
+ assert.deepEqual(requests.find(r=>r.path==="live-plan").payload.selected,["0"]);
+ await elements["live-deploy"].fire("click");
+ assert.match(elements["live-status"].textContent,/Deployment failed: failed safely/);
+})().catch(error=>{console.error(error);process.exitCode=1});
+"""
+        result = subprocess.run(
+            ["node", "-e", harness], input=script, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_single_fix_archive_ui_and_service_confirmation(self):
         spec = importlib.util.spec_from_file_location(
             "fleet_config_ui_fix_js", Path(__file__).resolve().parents[1] / "fleet-config-ui.py"
@@ -27,7 +83,8 @@ class Element {
 const elements=Object.fromEntries(["form","status","dry","deploy","original","edited","packages","inventory",
  "mode","results","refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
  "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
- "gateway-penalty","gateway-mode","gateway-check"].map(id=>[id,new Element()]));
+ "gateway-penalty","gateway-mode","gateway-check","live-source","live-scan","live-plan","live-status",
+ "live-results","live-select","live-deploy"].map(id=>[id,new Element()]));
 elements["target-mode"].value="all";elements.mode.value="none";elements.discover.checked=true;
 let requests=[],promptText="";
 class FileReader {readAsDataURL(file){this.result="data:application/gzip;base64,"+file.data;this.onload()}}
@@ -82,7 +139,8 @@ class Element {
 const elements=Object.fromEntries(["form","status","dry","deploy","original","edited","packages","inventory",
  "mode","results","refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
  "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
- "gateway-penalty","gateway-mode","gateway-check"].map(id=>[id,new Element()]));
+ "gateway-penalty","gateway-mode","gateway-check","live-source","live-scan","live-plan","live-status",
+ "live-results","live-select","live-deploy"].map(id=>[id,new Element()]));
 elements.seed.value="root@192.0.2.1";elements.discover.checked=true;elements["target-mode"].value="all";
 let requests=[],accepted=false,promptText="",answer="no";
 const node={name:"old",host:"root@192.0.2.2",hostname:"new",board:"aruba,ap-303",
@@ -141,7 +199,8 @@ const elements = Object.fromEntries(
   ["form", "status", "dry", "deploy", "original", "edited", "packages", "inventory", "mode", "results",
    "refresh-nodes", "node-status", "node-results", "target-mode", "targets", "discover", "seed",
    "firmware", "firmware-check", "firmware-flash", "firmware-status", "radio-check",
-   "gateway", "gateway-penalty", "gateway-mode", "gateway-check"]
+   "gateway", "gateway-penalty", "gateway-mode", "gateway-check", "live-source", "live-scan",
+   "live-plan", "live-status", "live-results", "live-select", "live-deploy"]
   .map(id => [id, new Element()]));
 elements.dry.disabled = elements.deploy.disabled = true;
 elements.inventory.value = "fleet-inventory.json";
@@ -301,7 +360,8 @@ const elements = Object.fromEntries(
   ["form","status","dry","deploy","original","edited","packages","inventory","mode","results",
    "refresh-nodes","node-status","node-results","target-mode","targets","discover","seed",
    "firmware","firmware-check","firmware-flash","firmware-status","radio-check","gateway",
-   "gateway-penalty","gateway-mode","gateway-check"].map(id => [id, new Element()]));
+   "gateway-penalty","gateway-mode","gateway-check","live-source","live-scan","live-plan","live-status",
+   "live-results","live-select","live-deploy"].map(id => [id, new Element()]));
 elements.inventory.value = "inventory.json"; elements.mode.value = "none";
 elements.discover.checked = true; elements["target-mode"].value = "models";
 elements.targets.value = "aruba_ap-303";

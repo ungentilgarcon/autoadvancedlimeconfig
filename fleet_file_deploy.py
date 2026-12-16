@@ -55,6 +55,7 @@ class NodePlan:
     files: tuple[PlannedFile, ...]
     packages: tuple[str, ...] = ()
     package_manager: str | None = None
+    install_missing_only: bool = False
 
 
 def read_node_file(node, path: str) -> Entry | None:
@@ -297,10 +298,17 @@ def install_packages(plan: NodePlan) -> None:
         raise ArchiveError(f"{plan.node}: invalid package installation plan")
     names = " ".join(shlex.quote(name) for name in plan.packages)
     install = f"apk add -- {names}" if manager == "apk" else f"opkg install {names}"
+    missing_check = ""
+    if plan.install_missing_only:
+        listing = ("installed=$(apk info); " if manager == "apk" else
+                   "raw=$(opkg list-installed); installed=$(printf '%s\\n' \"$raw\" | cut -d ' ' -f 1); ")
+        missing_check = (f"{listing}for pkg in {names}; do "
+                         "if printf '%s\\n' \"$installed\" | grep -Fx \"$pkg\" >/dev/null; then "
+                         "echo \"Package already installed: $pkg\" >&2; exit 1; fi; done; ")
     result = fleet.remote(plan.node, "set -e; mkdir -p /root/libremesh-failsafe; "
                           "exec 9>/root/libremesh-failsafe/operation.lock; flock -x 9; "
                           "test ! -s /root/libremesh-failsafe/cfg-pending; "
-                          f"{install} 9>&-", timeout=600)
+                          f"{missing_check}{install} 9>&-", timeout=600)
     if result.returncode:
         detail = (result.stderr.strip() or result.stdout.strip() or "remote command failed")[-2000:]
         raise ArchiveError(f"{plan.node}: {manager} installation failed: {detail}")
@@ -366,16 +374,19 @@ def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 60
                 package_completed.append(str(plan.node))
                 if not all(_health(node, nodes) for node in nodes):
                     raise ArchiveError(f"Fleet health failed after package installation on {plan.node}")
-        if not any(plan.files for plan in plans):
+        file_plans = [plan for plan in plans if plan.files]
+        if not file_plans:
             return change_id
+        file_nodes = [plan.node for plan in file_plans]
+        file_node_names = {node.name for node in file_nodes}
         with tempfile.TemporaryDirectory(prefix="fleet-files-") as directory:
-            for plan in plans:
+            for plan in file_plans:
                 staged.append(plan.node)
                 _stage(plan, change_id, mode, Path(directory))
         identity.verify_nodes(fleet, nodes)
-        offsets = fleet.parallel(nodes, fleet.clock_offset)
+        offsets = fleet.parallel(file_nodes, fleet.clock_offset)
         target = time.time() + lead
-        for node in nodes:
+        for node in file_nodes:
             epoch = round(target + offsets[node.name])
             _call(node, f"{HELPER} apply-at {change_id} {epoch} {window}")
         if time.time() >= target - 15:
@@ -384,7 +395,8 @@ def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 60
         deadline = time.monotonic() + window - 120
         while time.monotonic() < deadline:
             checks = fleet.parallel(nodes, lambda n: (
-                _status(n, change_id).get("state") == "applied" and _health(n, nodes)
+                (n.name not in file_node_names or _status(n, change_id).get("state") == "applied")
+                and _health(n, nodes)
             ))
             if all(checks.values()):
                 break
@@ -392,16 +404,16 @@ def deploy(plans: list[NodePlan], mode: str, *, lead: int = 60, window: int = 60
         else:
             raise ArchiveError("Fleet did not become healthy before the rollback deadline")
         if validate_applied is not None:
-            for plan in plans:
-                for node in nodes:
+            for plan in file_plans:
+                for node in file_nodes:
                     _call(node, f"{HELPER} extend {change_id} 600")
                 validate_applied(plan)
             if not all(fleet.parallel(nodes, lambda node: _health(node, nodes)).values()):
                 raise ArchiveError("Fleet health failed after activation validation")
-        for node in nodes:
+        for node in file_nodes:
             _call(node, f"{HELPER} extend {change_id} 600")
         failures = []
-        for node in nodes:
+        for node in file_nodes:
             result = fleet.remote(node, f"{HELPER} confirm {change_id}")
             if result.returncode and _status(node, change_id).get("state") != "confirmed":
                 failures.append(str(node))

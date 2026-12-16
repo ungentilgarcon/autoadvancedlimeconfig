@@ -20,6 +20,7 @@ import fleet_file_deploy as deployment
 import fleet_firmware as firmware
 import fleet_gateway_preference as gateway_preference
 import fleet_identity_approvals as identity
+import fleet_live_diff as live_diff
 import fleet_mesh_discovery as mesh_discovery
 import fleet_radio_recovery as radio_recovery
 from fleet_archive import (
@@ -100,6 +101,21 @@ placeholder="PICOT-ap-0e9f34"></label>
 <label>Other gateway metric penalty <input id="gateway-penalty" type="number"
 min="1" max="8192" value="256"></label>
 <button id="gateway-check" type="button">Dry run gateway preference</button>
+<h2>Compare live node configurations</h2>
+<p class="warning">Compare one reference with the selected targets above. Known identity,
+network and hardware settings, SSH keys, gateway preference and live Auto-WAN state are
+protected. Other files can still contain identity, passwords or hardware-specific settings:
+review each diff before selecting it. Packages are installed, never intentionally removed.
+Kernel modules are excluded. Package and service effects cannot be rolled back.
+Auto-WAN's enabled state stays local; enabled instances restart after settings change.
+Other service states are not cloned. Only sysupgrade backup files and installed packages
+are compared; target-only items are shown but never removed. This does not flash firmware.</p>
+<label>Reference node <select id="live-source"><option value="">Refresh nodes first</option></select></label>
+<button id="live-scan" type="button">Compare live nodes</button>
+<p id="live-status" role="status"></p><div id="live-results"></div>
+<button id="live-select" type="button">Select reviewed files and listed packages</button>
+<button id="live-plan" type="button" disabled>Review selected changes</button>
+<button id="live-deploy" type="button" disabled>Deploy reviewed changes</button>
 <h2>Firmware upgrade</h2>
 <p class="warning">Firmware flashing can permanently brick a router and cannot be rolled back
 automatically. Use a matching sysupgrade image, test a pilot, and keep recovery access.
@@ -124,6 +140,10 @@ const nodeResults=document.getElementById("node-results");
 const radioCheck=document.getElementById("radio-check");
 const gatewayInput=document.getElementById("gateway"), gatewayPenalty=document.getElementById("gateway-penalty");
 const gatewayMode=document.getElementById("gateway-mode"), gatewayCheck=document.getElementById("gateway-check");
+const liveSource=document.getElementById("live-source"), liveScan=document.getElementById("live-scan");
+const livePlan=document.getElementById("live-plan"), liveStatus=document.getElementById("live-status");
+const liveResults=document.getElementById("live-results"), liveDeploy=document.getElementById("live-deploy");
+let liveScanId=null;
 const firmwareInput=document.getElementById("firmware"), firmwareCheck=document.getElementById("firmware-check");
 const firmwareFlash=document.getElementById("firmware-flash"), firmwareStatus=document.getElementById("firmware-status");
 let uploaded=null, planId=null, planNodes=[], planExcluded=[], changeCount=0, revision=0, deploying=false;
@@ -131,11 +151,12 @@ let planKind=null;
 let firmwarePlan=null, firmwarePhase=null, firmwareNodes=[], firmwarePilot=null, firmwareExcluded=[];
 let nodeRevision=0;
 function invalidate(){revision++;planId=null;planKind=null;planNodes=[];planExcluded=[];deploy.disabled=true;
+liveScanId=null;livePlan.disabled=true;liveDeploy.disabled=true;
 firmwarePlan=null;firmwarePhase=null;firmwareNodes=[];firmwarePilot=null;firmwareExcluded=[];firmwareFlash.disabled=true;
 firmwareStatus.textContent=""}
 function updateDry(){dry.disabled=deploying||!uploaded||(!changeCount&&!uploaded.packages.trim());
 firmwareCheck.disabled=deploying||!firmwareInput.files.length;radioCheck.disabled=deploying;
-gatewayCheck.disabled=deploying}
+gatewayCheck.disabled=deploying;liveScan.disabled=deploying}
 function updatePackageOnly(){
 if(originalInput.files.length||editedInput.files.length)return false;
 uploaded={original:null,edited:null,packages:packagesInput.value};changeCount=0;
@@ -157,6 +178,12 @@ nodeStatus.textContent="Checking inventory nodes (read-only)...";
 try{
 const data=await post("nodes",{inventory,discover:discoverInput.checked,seed});
 if(version!==nodeRevision)return;
+const selectedSource=liveSource.value;liveSource.replaceChildren();
+const empty=document.createElement("option");empty.value="";empty.textContent="Select reference node";
+liveSource.append(empty);
+for(const node of data.nodes.filter(item=>item.status==="available")){
+const option=document.createElement("option");option.value=node.name;option.textContent=node.name;
+liveSource.append(option)}liveSource.value=selectedSource;
 const table=document.createElement("table"), header=document.createElement("tr");
 for(const name of ["Node","Source","SSH host","Live hostname","Live model","Model ID","Status","Identity"]){
 const th=document.createElement("th");th.textContent=name;header.append(th)}table.append(header);
@@ -298,7 +325,52 @@ status.textContent="Gateway preference dry run passed for: "+result.nodes.join("
 (result.preferred?"Preferred: "+result.preferred+"; other gateway penalty: "+result.penalty:
 "Preference will be removed")+". "+(result.actions||[]).join("; ")+". No routers were changed.";
 }catch(error){if(version===revision)status.textContent="Error: "+error.message}});
-deploy.addEventListener("click",async()=>{if(!planId)return;
+liveSource.addEventListener("change",()=>{invalidate();liveResults.replaceChildren();liveStatus.textContent=""});
+liveScan.addEventListener("click",async()=>{
+invalidate();liveResults.replaceChildren();liveStatus.textContent="Comparing live nodes...";
+const version=revision;
+try{
+const result=await post("live-scan",{inventory:inventoryInput.value,discover:discoverInput.checked,
+seed:seedInput.value.trim(),target_mode:targetMode.value,targets:targetsInput.value,source:liveSource.value});
+if(version!==revision)return;
+liveScanId=result.scan_id;
+for(const item of result.differences){
+const row=document.createElement("div"), choice=document.createElement("input");
+choice.type="checkbox";choice.value=item.id;choice.disabled=item.kind!=="package";
+choice.addEventListener("change",()=>{revision++;planId=null;deploy.disabled=true;liveDeploy.disabled=true});
+row.append(choice);const label=document.createElement("span");
+const kind=item.kind==="extra-file"?"target-only backup file (not removed)":
+item.kind==="extra-package"?"target-only package (not removed)":item.kind;
+label.textContent=" "+item.node+": "+kind+" "+item.name+" ";row.append(label);
+if(item.kind==="file"||item.kind==="extra-file"){
+const show=document.createElement("button");show.type="button";show.textContent="Review diff";
+show.addEventListener("click",async()=>{try{
+const data=await post("live-detail",{scan_id:liveScanId,id:item.id});
+const pre=document.createElement("pre");pre.textContent=data.diff;row.append(pre);
+if(item.kind==="file")choice.disabled=false;show.disabled=true;
+}catch(error){liveStatus.textContent="Error: "+error.message}});
+row.append(show)}liveResults.append(row)}
+livePlan.disabled=!result.differences.length;
+liveStatus.textContent=result.differences.length+" differences; select what to sync. "+
+(result.skipped.length?"Protected or unsupported: "+result.skipped.join(", ")+". ":"")+
+(result.excluded_candidates.length?"Unverified candidates excluded: "+
+result.excluded_candidates.join(", ")+". ":"")+"Review files individually.";
+}catch(error){if(version===revision)liveStatus.textContent="Error: "+error.message}});
+document.getElementById("live-select").addEventListener("click",()=>{
+for(const item of document.querySelectorAll("#live-results input:not(:disabled)"))item.checked=true;
+revision++;planId=null;deploy.disabled=true;liveDeploy.disabled=true});
+livePlan.addEventListener("click",async()=>{
+const scan=liveScanId, version=revision;
+try{
+const selected=Array.from(document.querySelectorAll("#live-results input:checked"),item=>item.value);
+const result=await post("live-plan",{scan_id:scan,selected});
+if(version!==revision)return;
+planId=result.plan_id;planKind="live";planNodes=result.nodes;planExcluded=[];
+deploy.disabled=false;liveDeploy.disabled=false;
+liveStatus.textContent="Live sync dry run passed for: "+result.nodes.join(", ")+". "+
+result.actions.join("; ")+". Packages and service effects cannot be rolled back.";
+}catch(error){if(version===revision)liveStatus.textContent="Error: "+error.message}});
+async function deployPlan(){if(!planId)return;
 const answer=prompt("This will change: "+planNodes.join(", ")+". It may disconnect the mesh. "+
 (planExcluded.length?"Unverified candidates excluded: "+planExcluded.map(item=>item.name).join(", ")+". ":"")+
 (planKind==="radio"?"The watchdog will be enabled and restarted where its existing setting is enabled; "+
@@ -306,6 +378,8 @@ const answer=prompt("This will change: "+planNodes.join(", ")+". It may disconne
 (planKind==="fix"?"Selected init services will be enabled and restarted after file deployment; "+
 "service actions and side effects cannot be automatically rolled back. ":"")+
 (planKind==="gateway"?"Babel routing will be reloaded and may interrupt traffic. ":"")+
+(planKind==="live"?"Selected files and packages will be applied; enabled Auto-WAN services may restart. "+
+"Other service state is not cloned. ":"")+
 "Packages and their dependencies are not rolled back; partial installation may remain. "+
 "File rollback and synchronization are best effort. Type DEPLOY to proceed:");
 if(answer!=="DEPLOY")return;const id=planId,kind=planKind;invalidate();deploying=true;updateDry();
@@ -320,8 +394,11 @@ kind==="radio"?
 kind==="fix"?"Fix files deployed. Service commands succeeded: "+
 (result.activated.join(", ")||"none")+". Verify service health. Change ID: "+result.change_id:
 "Deployment completed on all nodes. Change ID: "+result.change_id;
-}catch(error){status.textContent="Deployment failed: "+error.message}
-finally{deploying=false;updateDry()}});
+if(kind==="live")liveStatus.textContent=status.textContent;
+}catch(error){status.textContent="Deployment failed: "+error.message;
+if(kind==="live")liveStatus.textContent=status.textContent}
+finally{deploying=false;updateDry()}}
+deploy.addEventListener("click",deployPlan);liveDeploy.addEventListener("click",deployPlan);
 firmwareCheck.addEventListener("click",async()=>{
 invalidate();firmwareStatus.textContent="Checking firmware on selected nodes; no firmware will be flashed...";
 const version=revision;
@@ -496,6 +573,7 @@ def verify_target_boards(nodes: list, expected: dict[str, str], hostnames: dict[
 
 def make_handler(token: str):
     plans: dict[str, tuple[float, list, str, dict[str, str], dict[str, str]]] = {}
+    live_scans: dict[str, tuple[float, list, set[int], dict[str, str], dict[str, str]]] = {}
     firmware_plans: dict[str, tuple[float, firmware.FirmwarePlan, str, list[str]]] = {}
     identity_reviews: dict[str, tuple[float, dict, identity.Approval]] = {}
     firmware_lock = threading.Lock()
@@ -565,6 +643,7 @@ def make_handler(token: str):
             if self.path != f"/{token}/{action}" or action not in (
                 "nodes", "compare", "dry-run", "deploy", "firmware-check", "firmware-pilot",
                 "firmware-continue", "radio-check", "gateway-check", "identity-review", "identity-approve",
+                "live-scan", "live-detail", "live-plan",
             ):
                 self.reply(404, b"Not found", "text/plain")
                 return
@@ -583,13 +662,89 @@ def make_handler(token: str):
                 if not isinstance(payload, dict):
                     raise ArchiveError("Invalid request")
                 if action in ("compare", "dry-run", "deploy", "firmware-check", "radio-check", "gateway-check",
-                              "identity-review", "identity-approve"):
+                              "identity-review", "identity-approve", "live-scan", "live-plan"):
                     with firmware_lock:
                         firmware_plans.clear()
                 if action in ("firmware-check", "firmware-pilot", "firmware-continue", "radio-check", "gateway-check",
-                              "identity-review", "identity-approve"):
+                              "identity-review", "identity-approve", "live-scan", "live-plan"):
                     plans.clear()
-                if action == "identity-review":
+                if action == "live-scan":
+                    source_name = payload.get("source")
+                    if not isinstance(source_name, str) or not source_name:
+                        raise ArchiveError("Select a reference node")
+                    deployment.fleet.load_passwords(deployment.fleet.dl.DEFAULT_PASS_FILE)
+                    nodes, details = resolve_nodes(payload, include_inventory_details=False)
+                    sources = [node for node in nodes if node.name == source_name]
+                    if len(sources) != 1:
+                        raise ArchiveError("Reference node is not available in the fleet")
+                    targets, _ = select_targets(nodes, payload.get("target_mode", "all"),
+                                                 payload.get("targets", ""))
+                    targets = [node for node in targets if node.name != source_name]
+                    if not targets:
+                        raise ArchiveError("Select at least one target other than the reference")
+                    addresses = [str(ipaddress.ip_address(node.mesh_ip)) for node in [*sources, *targets]]
+                    if len(addresses) != len(set(addresses)):
+                        raise ArchiveError("Reference and targets must have distinct mesh addresses")
+                    inspected = inspect_inventory([*sources, *targets])
+                    if any(item["status"] != "available" or not item.get("hostname") for item in inspected):
+                        raise ArchiveError("All selected nodes must be reachable and identified")
+                    expected = {item["name"]: item["board"] for item in inspected if item["name"] != source_name}
+                    hostnames = {item["name"]: item["hostname"] for item in inspected if item["name"] != source_name}
+                    identity.verify_nodes(deployment.fleet, [*sources, *targets])
+                    boards = {item["name"]: item["board"] for item in inspected}
+                    differences, skipped = live_diff.compare(sources[0], targets, boards)
+                    live_scans.clear()
+                    scan_id = secrets.token_urlsafe(32)
+                    live_scans[scan_id] = (time.monotonic(), differences, set(), expected, hostnames)
+                    result = {"scan_id": scan_id, "skipped": skipped,
+                              "differences": [
+                                  {"id": str(index), "node": item.node.name, "kind": item.kind,
+                                   "name": "/" + item.name if item.kind in ("file", "extra-file") else item.name}
+                                  for index, item in enumerate(differences)
+                              ],
+                              "excluded_candidates": [
+                                  item["name"] for item in details if item.get("source") == "discovered"
+                                  and item["status"] != "available"
+                              ]}
+                elif action == "live-detail":
+                    scan_id = payload.get("scan_id")
+                    saved = live_scans.get(scan_id) if isinstance(scan_id, str) else None
+                    index = payload.get("id")
+                    if (saved is None or time.monotonic() - saved[0] > 600
+                            or not isinstance(index, str) or not index.isdecimal()
+                            or int(index) >= len(saved[1])):
+                        raise ArchiveError("Comparison expired or the difference is invalid")
+                    number = int(index)
+                    text = live_diff.detail(saved[1][number])
+                    saved[2].add(number)
+                    result = {"diff": text}
+                elif action == "live-plan":
+                    scan_id = payload.get("scan_id")
+                    saved = live_scans.get(scan_id) if isinstance(scan_id, str) else None
+                    selected = payload.get("selected")
+                    if (saved is None or time.monotonic() - saved[0] > 600
+                            or not isinstance(selected, list) or not selected
+                            or any(not isinstance(item, str) or not item.isdecimal() for item in selected)
+                            or len(selected) != len(set(selected))):
+                        raise ArchiveError("Comparison expired or selection is invalid")
+                    indexes = [int(item) for item in selected]
+                    if len(indexes) != len(set(indexes)) or any(index >= len(saved[1]) for index in indexes):
+                        raise ArchiveError("Selection contains an invalid difference")
+                    chosen = [saved[1][index] for index in indexes]
+                    if any(item.kind == "file" and index not in saved[2]
+                           for index, item in zip(indexes, chosen)):
+                        raise ArchiveError("Review every selected file diff first")
+                    selected_nodes = {item.node.name for item in chosen}
+                    expected = {name: board for name, board in saved[3].items() if name in selected_nodes}
+                    hostnames = {name: name_value for name, name_value in saved[4].items()
+                                 if name in selected_nodes}
+                    planned = live_diff.prepare(chosen)
+                    live_scans.pop(scan_id, None)
+                    plan_id = secrets.token_urlsafe(32)
+                    plans[plan_id] = (time.monotonic(), planned, "live", expected, hostnames)
+                    result = {"plan_id": plan_id, "nodes": [plan.node.name for plan in planned],
+                              "actions": [f"{item.node.name}: {item.kind} {item.name}" for item in chosen]}
+                elif action == "identity-review":
                     deployment.fleet.load_passwords(deployment.fleet.dl.DEFAULT_PASS_FILE)
                     reviewed = review_identity(payload)
                     now = time.monotonic()
@@ -708,9 +863,11 @@ def make_handler(token: str):
                     mode = ("none" if plan[2] == "radio" else
                             plan[2].removeprefix("fix-") if plan[2].startswith("fix-") else plan[2])
                     result = {"change_id": deployment.deploy(
-                        plan[1], "reload" if plan[2] == "gateway" else mode,
+                        plan[1], "reload" if plan[2] in ("gateway", "live") else mode,
                         **({"validate_applied": gateway_preference.validate_applied}
-                           if plan[2] == "gateway" else {})
+                           if plan[2] == "gateway" else
+                           {"validate_applied": live_diff.validate_applied}
+                           if plan[2] == "live" else {})
                     )}
                     if plan[2] == "radio":
                         try:

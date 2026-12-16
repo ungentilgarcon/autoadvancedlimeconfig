@@ -1306,6 +1306,41 @@ selected nodes. Model-targeted nodes are checked again before deployment, and
 a changed or unavailable board invalidates the plan. Discovered targets also
 have their hostname checked again before deployment.
 
+#### Compare and synchronize live nodes
+
+In the fleet UI, choose the targets using **All**, **Node names**, or **Models**,
+then choose a reference node under **Compare live nodes**. Compare, review each
+file diff, and select only the files and packages you want on each target.
+The source is automatically excluded from the targets. Run the live sync dry
+run, check its exact actions and targets, and type `DEPLOY` to confirm. Start
+with one pilot and keep independent recovery access; rollback is best effort.
+
+The comparison reads each node's `sysupgrade` backup and installed package
+names; it does not flash firmware, compare package versions, or include files
+outside the backup. Target-only backup files and packages are displayed but
+not removed. Binary files cannot be synchronized. Known identity, networking,
+SSH-key, recovery and gateway-preference files are excluded, but arbitrary
+custom files may still contain secrets or node-specific settings. Review every
+file carefully. Clicking **Review diff** reveals its values in the local
+browser; keep the browser and tokenized UI URL private.
+
+Only missing selected packages are requested. Kernel modules and the kernel
+are excluded; on different board models, names containing `firmware` or
+starting with `ath`, `uboot`, or `mtd` are also excluded. These checks do not
+prove other packages are compatible: review model-specific packages yourself.
+Package manager dependencies may be upgraded or otherwise changed, and
+concurrent package operations can race with the installed-package check.
+Packages, dependencies, and their side effects cannot be rolled back.
+
+Auto-WAN synchronization copies only portable probe settings; each target's
+enabled status, guard and live state remain local. If already enabled, it is
+restarted after its configuration is applied. A disabled or missing Auto-WAN
+service is not enabled by this workflow. Other service states are not cloned;
+copied init scripts are not automatically enabled or restarted. Configuration
+reload and service side effects are not guaranteed to roll back. Deployment
+also installs the fleet recovery helpers. Check service status and logs after
+deployment and use the Auto-WAN installation instructions above if necessary.
+
 #### Firmware images in the UI
 
 The **Firmware upgrade** section accepts one `.bin` or `.itb` sysupgrade

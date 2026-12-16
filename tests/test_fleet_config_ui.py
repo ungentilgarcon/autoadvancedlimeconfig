@@ -63,6 +63,45 @@ class WebTests(unittest.TestCase):
             urllib.request.urlopen(request)
         self.assertEqual(error.exception.code, 403)
 
+    def test_live_diff_requires_review_and_confirmation(self):
+        source = ui.deployment.fleet.Node({"name": "source", "host": "root@192.0.2.1",
+                                           "mesh_ip": "192.0.2.1"})
+        target = ui.deployment.fleet.Node({"name": "target", "host": "root@192.0.2.2",
+                                           "mesh_ip": "192.0.2.2"})
+        before = ui.live_diff.Entry("file", b"secret=old\n", 0o600)
+        after = ui.live_diff.Entry("file", b"secret=new\n", 0o600)
+        difference = ui.live_diff.Difference(target, "file", "etc/config/test", before, after)
+        details = [{"name": node.name, "status": "available", "hostname": node.name,
+                    "board": "board"} for node in (source, target)]
+        plan = ui.deployment.NodePlan(target, ())
+        payload = {"inventory": "fleet.json", "discover": False, "seed": "",
+                   "target_mode": "all", "targets": "", "source": "source"}
+        with patch.object(ui.deployment.fleet, "load_passwords"), \
+             patch.object(ui, "resolve_nodes", return_value=([source, target], [])), \
+             patch.object(ui, "inspect_inventory", return_value=details), \
+             patch.object(ui.identity, "verify_nodes"), \
+             patch.object(ui.live_diff, "compare", return_value=([difference], [])), \
+             patch.object(ui.live_diff, "prepare", return_value=[plan]), \
+             patch.object(ui, "verify_target_boards"), \
+             patch.object(ui.deployment, "deploy", return_value="web-live") as deploy:
+            with self.post("live-scan", payload) as response:
+                body = response.read().decode()
+            self.assertNotIn("secret", body)
+            scan = json.loads(body)["scan_id"]
+            selection = {"scan_id": scan, "selected": ["0"]}
+            with self.assertRaises(urllib.error.HTTPError):
+                self.post("live-plan", selection)
+            with self.post("live-detail", {"scan_id": scan, "id": "0"}) as response:
+                self.assertIn("secret=new", json.load(response)["diff"])
+            with self.post("live-plan", selection) as response:
+                plan_id = json.load(response)["plan_id"]
+            deploy.assert_not_called()
+            with self.assertRaises(urllib.error.HTTPError):
+                self.post("deploy", {"plan_id": plan_id, "confirmation": "yes"})
+            with self.post("deploy", {"plan_id": plan_id, "confirmation": "DEPLOY"}) as response:
+                self.assertEqual(json.load(response)["change_id"], "web-live")
+            self.assertIs(deploy.call_args.kwargs["validate_applied"], ui.live_diff.validate_applied)
+
     def test_gateway_preference_requires_dry_run_and_confirmation(self):
         node = ui.deployment.fleet.Node({"name": "primary", "host": "root@192.0.2.1",
                                          "mesh_ip": "192.0.2.1"})

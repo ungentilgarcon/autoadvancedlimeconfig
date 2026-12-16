@@ -178,6 +178,40 @@ class PreflightTests(unittest.TestCase):
         install.assert_not_called()
         packages.assert_not_called()
 
+    def test_mixed_package_only_and_file_targets_stage_only_files(self):
+        second = deployment.fleet.Node({
+            "name": "b", "host": "root@192.0.2.2", "mesh_ip": "192.0.2.2",
+        })
+        change = Change("opt/tool", None, Entry("file", b"x", 0o600))
+        plans = [deployment.NodePlan(self.node, (), ("nano",), "apk"),
+                 deployment.NodePlan(second, (deployment.PlannedFile(change, None, change.edited),))]
+        def parallel(nodes, function):
+            return {node.name: function(node) for node in nodes}
+        with patch.object(deployment.identity, "verify_nodes"), \
+             patch.object(deployment, "check_packages"), \
+             patch.object(deployment, "_install"), \
+             patch.object(deployment, "_health", return_value=True), \
+             patch.object(deployment, "install_packages"), \
+             patch.object(deployment, "_stage") as stage, \
+             patch.object(deployment, "_call"), \
+             patch.object(deployment, "_status", return_value={"state": "applied"}), \
+             patch.object(deployment.fleet, "remote", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.object(deployment.fleet, "parallel", side_effect=parallel), \
+             patch.object(deployment.fleet, "clock_offset", return_value=0), \
+             patch.object(deployment.time, "sleep"):
+            deployment.deploy(plans, "none")
+        self.assertEqual([call.args[0].node.name for call in stage.call_args_list], ["b"])
+
+    def test_install_missing_only_rechecks_under_fleet_lock(self):
+        plan = deployment.NodePlan(self.node, (), ("nano",), "apk", install_missing_only=True)
+        failure = subprocess.CompletedProcess([], 1, "", "Package already installed: nano")
+        with patch.object(deployment.fleet, "remote", return_value=failure) as remote:
+            with self.assertRaisesRegex(ArchiveError, "Package already installed"):
+                deployment.install_packages(plan)
+        command = remote.call_args.args[1]
+        self.assertLess(command.index("flock -x"), command.index("installed=$(apk info)"))
+        self.assertLess(command.index("installed=$(apk info)"), command.index("apk add"))
+
 
 if __name__ == "__main__":
     unittest.main()
