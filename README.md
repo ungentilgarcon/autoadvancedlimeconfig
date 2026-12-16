@@ -452,9 +452,9 @@ A small daemon (`/usr/sbin/picot-autowan`, procd). The promoted port simply
    LAN bridge, so a client or mesh cable can be plugged in there later.
 
 ```sh
-python3 deploy-libremesh.py autowan --device aruba,ap-303 --host root@ARUBA_HOST
-python3 deploy-libremesh.py autowan --device aruba,ap-303 --host root@ARUBA_HOST --action status
-python3 deploy-libremesh.py autowan --device aruba,ap-303 --host root@ARUBA_HOST --action disable
+python3 deploy-libremesh.py autowan --device aruba-ap-303 --host root@ARUBA_HOST
+python3 deploy-libremesh.py autowan --device aruba-ap-303 --host root@ARUBA_HOST --action status
+python3 deploy-libremesh.py autowan --device aruba-ap-303 --host root@ARUBA_HOST --action disable
 ```
 
 `disable` stops the daemon and returns the promoted port to the bridge.
@@ -481,7 +481,7 @@ Settings live in `/etc/config/picot-autowan` (`probe_seconds`, `down_seconds`,
 e.g. `uci set picot-autowan.settings.exclude_ports='lan1'`). The promoted
 state is also stored there, so it survives a reboot.
 
-Caveats (not yet tested on hardware; pilot on one node with console access):
+Caveats (pilot on one node with independent recovery access):
 
 - A port is detached from the bridge for about 10 seconds when a cable is
   plugged in. A laptop plugged into a LAN port sees a short blip and then
@@ -514,6 +514,47 @@ The firmware package manifest includes `watchping` and
 `babeld-auto-gw-mode`. The `autowan` deployment command also attempts to install
 them on an already-flashed node.
 
+#### Installing on an existing node without reflashing
+
+1. Connect the computer to the mesh and identify the node's stable mesh IP and
+   hardware model. Independently verify its SSH host key and configure
+   non-interactive root SSH access. The `autowan` command uses SSH key
+   authentication; it does not read SSH passwords from `.pass`. Check access
+   from the Linux or WSL environment with
+   `ssh -o BatchMode=yes root@10.100.X.Y true`.
+2. Ensure the node can reach its package feeds, and have independent recovery
+   access available. Probing a connected port can interrupt its clients.
+3. From the project directory, install on an Aruba AP-303 (replace the address):
+
+   ```sh
+   python3 deploy-libremesh.py autowan --device aruba-ap-303 --host root@10.100.X.Y
+   ```
+
+   Use `--device redmi-ax6000-ubootmod` for that Redmi model. On Windows with
+   the WSL launcher, the equivalent is:
+
+   ```powershell
+   .\wsl-run.ps1 deploy autowan --device aruba-ap-303 --host root@10.100.X.Y
+   ```
+
+The command checks the board, uploads the daemon and watchdog, installs the
+required packages with the node's package manager, and enables both services at
+boot. It does not flash firmware. If the node cannot reach package feeds, use
+the [offline package push](#offline-package-push) below instead.
+
+Check `--action status` with the same device and host arguments. Confirm the
+node remains reachable, has Internet access and, if it has an uplink, has a
+working WAN route. To disable Auto-WAN and return any promoted port to LAN, use
+the same command with `--action disable`; this does not uninstall the packages.
+Demotion can interrupt SSH, and the watchdog is not a full network rollback.
+The [console recovery commands](#what-picot-autowan-adds-only-the-missing-lan-port-piece)
+above can be used if SSH is lost.
+
+If the fleet uses a preferred gateway, add the node to the local fleet inventory
+and apply the preference to the complete fleet using the
+[preferred gateway controls](#preferred-gateway); installing Auto-WAN alone
+does not set that preference.
+
 #### Offline package push
 
 When the mesh uplink itself is down, local `.ipk` or `.apk` packages can be
@@ -527,12 +568,15 @@ python3 deploy-libremesh.py autowan \
   --local-packages /path/to/downloaded-packages
 ```
 
-The directory may contain `watchping`, `babeld-auto-gw-mode`, `kmod-*`, and
-dependency `.ipk` packages (or matching `.apk` packages). The script uploads
+The directory must include any missing `watchping`, `babeld-auto-gw-mode`,
+`flock`, `coreutils-timeout`, and their dependencies as compatible `.ipk` or
+`.apk` packages. The script uploads
 only regular files ending in `.ipk` or `.apk`, installs them with `opkg` or
 `apk`, and does not run `opkg update` or attempt to download missing packages.
 Package compatibility and architecture (`ipq40xx/generic` for AP-303,
 `mediatek/filogic` for the Redmi) remain the operator's responsibility.
+The offline APK install uses `--allow-untrusted`; independently verify package
+origin and integrity before installing.
 
 Recommended local cache layout:
 
@@ -640,28 +684,7 @@ not run `opkg update`. It uses `opkg install` for `.ipk` files and
 `apk add --allow-untrusted` for `.apk` files. Package dependencies must either
 already be installed or be included in the same push.
 
-#### First-time rollout
-
-From a computer that can reach the mesh:
-
-```sh
-python3 deploy-libremesh.py autowan \
-  --device aruba-ap-303 \
-  --host root@ARUBA_MESH_IP
-```
-
-Use the node's stable `10.100.0.0/16` address, not a `.home` or USB-hotspot
-address. Do not use the device hostname unless DNS/LLMNR resolves it from the
-connected computer.
-
-Check the result:
-
-```sh
-python3 deploy-libremesh.py autowan \
-  --device aruba-ap-303 \
-  --host root@ARUBA_MESH_IP \
-  --action status
-```
+#### Checking gateway health
 
 On the node, verify all of the following:
 
