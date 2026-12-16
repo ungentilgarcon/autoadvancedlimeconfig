@@ -406,7 +406,11 @@ def scenario_autowan(tb: t.Testbed) -> None:
 
         def ping_isp() -> bool:
             nonlocal ping
-            ping = c.sh(f"ping -c1 -W2 -I {port} 1.1.1.1 2>&1; true", check=False)
+            ping = c.sh(
+                f"ping -c1 -W2 -I {port} 8.8.8.8 2>&1; "
+                f"ping -c1 -W2 -I {port} 1.1.1.1 2>&1; true",
+                check=False,
+            )
             return bool(re.search(r"1 (?:packets )?received", ping))
 
         got = wait_for(ping_isp, 30, 2)

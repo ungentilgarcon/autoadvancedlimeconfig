@@ -8,3 +8,5 @@ luci
 nano-full
 vxlan
 ip-bridge
+watchping
+babeld-auto-gw-mode

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import gzip
 import json
 import os
 import platform
@@ -1097,11 +1098,336 @@ def _configure_vlans(
         ) from error
 
 
+def package_control_records(data: bytes) -> list[dict[str, str]]:
+    text = gzip.decompress(data).decode("utf-8", errors="replace") if data.startswith(b"\x1f\x8b") else data.decode("utf-8", errors="replace")
+    records: list[dict[str, str]] = []
+    record: dict[str, str] = {}
+    current = ""
+    for line in text.splitlines() + [""]:
+        if not line:
+            if record:
+                records.append(record)
+                record = {}
+                current = ""
+            continue
+        if line[:1].isspace() and current:
+            record[current] += "\n" + line.strip()
+        elif ":" in line:
+            current, value = line.split(":", 1)
+            record[current.strip()] = value.strip()
+    return records
+
+
+def collect_package_inventory(args: argparse.Namespace) -> None:
+    device = resolve_device(args.device, None)
+    board = check_remote_board(args.host, device)
+    remote_command = r'''
+set -eu
+printf '__BOARD__=%s\n' "$(cat /tmp/sysinfo/board_name 2>/dev/null || printf unknown)"
+for f in /etc/openwrt_release /etc/os-release; do
+  [ -r "$f" ] && sed -n 's/^DISTRIB_//p; s/^OPENWRT_//p' "$f"
+done
+printf '__ARCH__\n'
+if command -v opkg >/dev/null 2>&1; then
+  opkg print-architecture 2>/dev/null
+  printf '__INSTALLED__\n'
+  opkg list-installed 2>/dev/null
+  printf '__REPOSITORIES__\n'
+  grep -hE '^src/gz[[:space:]]+' /etc/opkg/*.conf 2>/dev/null || true
+else
+  printf '__INSTALLED__\n'
+fi
+printf '__PKG_MANAGER__=%s\n' "$(command -v opkg >/dev/null 2>&1 && echo opkg || echo unknown)"
+'''
+    result = run_command([*SSH_CMD, args.host, remote_command], capture=True)
+    inventory: dict = {
+        "board": board,
+        "device": device,
+        "architectures": [],
+        "installed": {},
+        "repositories": [],
+        "package_manager": "unknown",
+        "release": {},
+    }
+    section = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("__BOARD__="):
+            inventory["board"] = line.split("=", 1)[1]
+        elif line.startswith("__PKG_MANAGER__="):
+            inventory["package_manager"] = line.split("=", 1)[1]
+        elif line == "__ARCH__":
+            section = "arch"
+        elif line == "__INSTALLED__":
+            section = "installed"
+        elif line == "__REPOSITORIES__":
+            section = "repositories"
+        elif line and section == "arch":
+            fields = line.split()
+            if fields and fields[0] == "arch" and len(fields) >= 2:
+                inventory["architectures"].append(fields[1])
+            elif line:
+                inventory["architectures"].append(line)
+        elif line and section == "installed":
+            fields = line.split(" - ", 1)
+            if len(fields) == 2:
+                inventory["installed"][fields[0]] = fields[1]
+        elif line and section == "repositories":
+            fields = line.split()
+            if len(fields) >= 3 and fields[0] == "src/gz":
+                inventory["repositories"].append({
+                    "name": fields[1],
+                    "url": fields[2],
+                })
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            inventory["release"][key.strip()] = value.strip().strip("'\"")
+
+    if inventory["package_manager"] != "opkg":
+        raise DeployError("Remote package inventory requires opkg")
+    if not inventory["repositories"]:
+        raise DeployError("No opkg src/gz repositories found on the router")
+
+    output = args.output.expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote package inventory: {output}")
+    print(f"Board: {inventory['board']}")
+    print(f"Architectures: {' '.join(inventory['architectures']) or '(none)'}")
+    print(f"Repositories: {len(inventory['repositories'])}")
+    print(f"Installed packages: {len(inventory['installed'])}")
+
+
+def dependency_name(raw: str) -> str | None:
+    raw = raw.strip()
+    raw = raw.lstrip("(").strip()
+    raw = re.sub(r"^\s*[+!-]\s*", "", raw)
+    if " | " in raw:
+        raw = raw.split(" | ", 1)[0]
+    raw = re.split(r"\s*\(", raw, maxsplit=1)[0]
+    raw = raw.strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+_.@~-]*", raw) else None
+
+
+def package_satisfies_arch(record: dict[str, str], architectures: list[str]) -> bool:
+    architecture = record.get("Architecture", "")
+    if not architecture:
+        return True
+    return architecture in {"all", "noarch", *architectures}
+
+
+def download_package_bundle(args: argparse.Namespace) -> None:
+    inventory_path = args.inventory.expanduser().resolve()
+    if not inventory_path.is_file():
+        raise DeployError(f"Package inventory not found: {inventory_path}")
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    board = inventory["board"]
+    architectures = inventory["architectures"]
+    installed = inventory["installed"]
+    repositories = inventory["repositories"]
+    if not repositories:
+        raise DeployError("Inventory contains no repositories")
+
+    records: dict[str, dict[str, str]] = {}
+    repo_for_package: dict[str, str] = {}
+    print("Downloading and parsing package indexes...")
+    for repository in repositories:
+        base = repository["url"].rstrip("/")
+        index_data = None
+        for suffix in ("Packages.gz", "Packages"):
+            try:
+                request = urllib.request.Request(
+                    f"{base}/{suffix}",
+                    headers={"User-Agent": USER_AGENT},
+                )
+                with urllib.request.urlopen(request, timeout=args.timeout) as response:
+                    index_data = response.read()
+                break
+            except (urllib.error.URLError, TimeoutError, urllib.error.HTTPError):
+                continue
+        if index_data is None:
+            print(f"Warning: could not read index from {base}")
+            continue
+        for record in package_control_records(index_data):
+            name = record.get("Package")
+            if name and package_satisfies_arch(record, architectures):
+                current = records.get(name)
+                if current is None:
+                    records[name] = record
+                    repo_for_package[name] = base
+
+    if not records:
+        raise DeployError("No compatible packages found in the inventory repositories")
+
+    requested: list[str] = []
+    for package in args.package:
+        requested.extend(shlex.split(package))
+    if not requested:
+        raise DeployError("Provide --package PACKAGE (repeatable)")
+
+    missing = [name for name in requested if name not in records and name not in installed]
+    if missing:
+        raise DeployError("Requested packages not found: " + ", ".join(sorted(set(missing))))
+
+    closure: dict[str, dict[str, str]] = {}
+    pending = list(dict.fromkeys(requested))
+    while pending:
+        name = pending.pop(0)
+        if name in installed or name in closure:
+            continue
+        record = records.get(name)
+        if not record:
+            raise DeployError(f"Dependency {name} is not in the target repositories")
+        closure[name] = record
+        alternatives = record.get("Depends", "")
+        for raw_dep in alternatives.split(","):
+            choices = [
+                dependency_name(choice)
+                for choice in raw_dep.split("|")
+            ]
+            choices = [choice for choice in choices if choice]
+            selected = next(
+                (
+                    choice for choice in choices
+                    if choice in installed or choice in records
+                ),
+                choices[0] if choices else None,
+            )
+            if selected and selected not in installed:
+                pending.append(selected)
+
+    output = args.output.expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    package_files: list[str] = []
+    for name, record in closure.items():
+        filename = record.get("Filename") or record.get("Package") + "_" + record.get("Version", "") + "_*.ipk"
+        if "*" in filename:
+            raise DeployError(f"No exact Filename field for package {name}")
+        url = urllib.parse.urljoin(repo_for_package[name].rstrip("/") + "/", filename)
+        destination = output / Path(filename).name
+        print(f"Downloading {name}: {url}")
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=args.timeout) as response:
+                data = response.read()
+        except (urllib.error.URLError, TimeoutError) as error:
+            raise DeployError(f"Could not download {url}: {error}") from error
+        actual_sha = hashlib.sha256(data).hexdigest()
+        expected_sha = record.get("SHA256") or record.get("SHA256sum")
+        if expected_sha and actual_sha != expected_sha.lower():
+            raise DeployError(f"SHA256 mismatch for {name}: {destination}")
+        destination.write_bytes(data)
+        package_files.append(destination.name)
+
+    manifest = {
+        "board": board,
+        "architectures": architectures,
+        "inventory": str(inventory_path),
+        "packages": sorted(closure),
+        "package_files": package_files,
+        "directory": str(output),
+    }
+    manifest_path = output / "package-bundle.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Downloaded {len(package_files)} package(s)")
+    print(f"Manifest: {manifest_path}")
+
+
+def push_local_packages(args: argparse.Namespace) -> None:
+    device = resolve_device(args.device, None)
+    check_remote_board(args.host, device)
+
+    packages: list[Path] = []
+    if getattr(args, "manifest", None):
+        manifest_path = args.manifest.expanduser().resolve()
+        if not manifest_path.is_file():
+            raise DeployError(f"Package bundle manifest not found: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_dir = manifest_path.parent
+        for filename in manifest.get("package_files", []):
+            package = manifest_dir / filename
+            if not package.is_file():
+                raise DeployError(f"Bundled package not found: {package}")
+            packages.append(package)
+        manifest_board = manifest.get("board")
+        if manifest_board:
+            remote_board = check_remote_board(args.host, device)
+            if normalize_board(remote_board) != normalize_board(manifest_board):
+                raise DeployError(
+                    f"Manifest board {manifest_board} does not match remote {remote_board}"
+                )
+    for package in getattr(args, "package", []):
+        package = package.expanduser().resolve()
+        if not package.is_file():
+            raise DeployError(f"Local package file not found: {package}")
+        packages.append(package)
+    for package_dir in getattr(args, "package_dir", []):
+        package_dir = package_dir.expanduser().resolve()
+        if not package_dir.is_dir():
+            raise DeployError(f"Local package directory not found: {package_dir}")
+        packages.extend(
+            sorted(
+                path for path in package_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in {".ipk", ".apk"}
+            )
+        )
+    packages = sorted(set(packages), key=lambda path: str(path))
+    if not packages:
+        raise DeployError("Provide --package FILE or --package-dir DIR")
+
+    ipk_remote: list[str] = []
+    apk_remote: list[str] = []
+    remote_dir = "/tmp/libremesh-offline-packages"
+    ssh(args.host, f"rm -rf {remote_dir}; mkdir -p {remote_dir}")
+    for package in packages:
+        if package.suffix.lower() not in {".ipk", ".apk"}:
+            raise DeployError(f"Unsupported package format: {package}")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+_.@~-]*", package.name):
+            raise DeployError(f"Unsafe package filename: {package.name}")
+        remote = f"{remote_dir}/{package.name}"
+        run_command([
+            *SCP_CMD,
+            str(package),
+            f"{args.host}:{remote}",
+        ])
+        if package.suffix.lower() == ".ipk":
+            ipk_remote.append(remote)
+        else:
+            apk_remote.append(remote)
+
+    ipk_args = " ".join(shlex.quote(path) for path in ipk_remote)
+    apk_args = " ".join(shlex.quote(path) for path in apk_remote)
+    install_parts: list[str] = []
+    if ipk_args:
+        install_parts.append(
+            f"if command -v opkg >/dev/null 2>&1; then opkg install {ipk_args}; "
+            "else echo 'ERROR: .ipk packages require opkg' >&2; exit 1; fi"
+        )
+    if apk_args:
+        install_parts.append(
+            f"if command -v apk >/dev/null 2>&1; then apk add --allow-untrusted {apk_args}; "
+            "else echo 'ERROR: .apk packages require apk' >&2; exit 1; fi"
+        )
+    install_command = "; ".join(install_parts)
+    ssh(
+        args.host,
+        "set -eu; " + install_command
+        + f"; rm -rf {remote_dir}; echo 'Local package installation complete.'",
+    )
+    print(f"Pushed and attempted installation of {len(packages)} local package(s).")
+
+
 def manage_autowan(args: argparse.Namespace) -> None:
     device = resolve_device(args.device, None)
     check_remote_board(args.host, device)
     if args.action == "status":
-        ssh(args.host, "test -x /usr/sbin/picot-autowan && /usr/sbin/picot-autowan status")
+        ssh(
+            args.host,
+            "if test -x /usr/sbin/picot-autowan; then "
+            "/usr/sbin/picot-autowan status; "
+            "else echo 'picot-autowan: NOT INSTALLED'; "
+            "echo 'network.wan.device:' \"$(uci -q get network.wan.device 2>/dev/null || echo none)\"; "
+            "ip route; fi",
+        )
         return
     if args.action == "disable":
         ssh(
@@ -1122,23 +1448,82 @@ def manage_autowan(args: argparse.Namespace) -> None:
             *SCP_CMD,
             str(path), f"{args.host}:{remote}",
         ])
-    ssh(
-        args.host,
-        "set -eu; "
-        "cp /tmp/picot-autowan /usr/sbin/picot-autowan; "
-        "chmod 755 /usr/sbin/picot-autowan; "
-        "cp /tmp/picot-autowan.init /etc/init.d/picot-autowan; "
-        "chmod 755 /etc/init.d/picot-autowan; "
-        "rm -f /tmp/picot-autowan /tmp/picot-autowan.init; "
-        "/usr/sbin/picot-autowan check; "
-        "/usr/sbin/picot-autowan configure enable; "
+    package_commands = ""
+    if args.local_packages:
+        package_dir = args.local_packages.expanduser().resolve()
+        if not package_dir.is_dir():
+            raise DeployError(f"Local package directory not found: {package_dir}")
+        packages = sorted(
+            path for path in package_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in {".ipk", ".apk"}
+        )
+        if not packages:
+            raise DeployError(
+                f"No .ipk or .apk package files found in {package_dir}"
+            )
+        remote_package_dir = "/tmp/picot-autowan-packages"
+        ssh(args.host, f"rm -rf {remote_package_dir}; mkdir -p {remote_package_dir}")
+        ipk_remote: list[str] = []
+        apk_remote: list[str] = []
+        for package in packages:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+_.@~-]*", package.name):
+                raise DeployError(f"Unsafe package filename: {package.name}")
+            remote = f"{remote_package_dir}/{package.name}"
+            run_command([
+                *SCP_CMD,
+                str(package),
+                f"{args.host}:{remote}",
+            ])
+            if package.suffix.lower() == ".ipk":
+                ipk_remote.append(remote)
+            else:
+                apk_remote.append(remote)
+        ipk_args = " ".join(shlex.quote(path) for path in ipk_remote)
+        apk_args = " ".join(shlex.quote(path) for path in apk_remote)
+        package_parts: list[str] = []
+        if ipk_args:
+            package_parts.append(
+                f"if command -v opkg >/dev/null 2>&1; then opkg install {ipk_args}; "
+                "else echo 'ERROR: .ipk packages require opkg' >&2; exit 1; fi"
+            )
+        if apk_args:
+            package_parts.append(
+                f"if command -v apk >/dev/null 2>&1; then apk add --allow-untrusted {apk_args}; "
+                "else echo 'ERROR: .apk packages require apk' >&2; exit 1; fi"
+            )
+        package_commands = "; ".join(package_parts)
+        if package_commands:
+            package_commands += "; "
+    online_packages = (
+        "echo 'Local packages staged; online package download skipped.'; "
+        if args.local_packages
+        else "(opkg update && opkg install babeld-auto-gw-mode watchping) || true; "
+    )
+    cleanup_local = (
+        "rm -rf /tmp/picot-autowan-packages; "
+        if args.local_packages
+        else ""
+    )
+    remote_command = "".join((
+        "set -eu; ",
+        "cp /tmp/picot-autowan /usr/sbin/picot-autowan; ",
+        "chmod 755 /usr/sbin/picot-autowan; ",
+        "cp /tmp/picot-autowan.init /etc/init.d/picot-autowan; ",
+        "chmod 755 /etc/init.d/picot-autowan; ",
+        "rm -f /tmp/picot-autowan /tmp/picot-autowan.init; ",
+        package_commands,
+        online_packages,
+        "/usr/sbin/picot-autowan check; ",
+        "/usr/sbin/picot-autowan configure enable; ",
         "for p in /usr/sbin/picot-autowan /etc/init.d/picot-autowan "
         "/etc/config/picot-autowan; do "
         "grep -qxF \"$p\" /etc/sysupgrade.conf 2>/dev/null || "
-        "echo \"$p\" >> /etc/sysupgrade.conf; done; "
-        "/etc/init.d/picot-autowan enable; "
+        "echo \"$p\" >> /etc/sysupgrade.conf; done; ",
+        cleanup_local,
+        "/etc/init.d/picot-autowan enable; ",
         "/etc/init.d/picot-autowan restart",
-    )
+    ))
+    ssh(args.host, remote_command)
     print("Automatic WAN detection is running. Check with: autowan --action status")
 
 
@@ -1421,6 +1806,74 @@ def main() -> int:
     autowan.add_argument(
         "--action", choices=["enable", "disable", "status"], default="enable"
     )
+    autowan.add_argument(
+        "--local-packages",
+        type=Path,
+        metavar="DIR",
+        help="Push .ipk/.apk files from this local directory and do not download packages",
+    )
+
+    push_packages = commands.add_parser(
+        "push-packages",
+        help="Push and install local .ipk/.apk packages over SSH without repository access",
+    )
+    add_device_option(push_packages)
+    push_packages.add_argument("--host", required=True)
+    push_packages.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="FILE",
+        help="Local package file (repeatable)",
+    )
+    push_packages.add_argument(
+        "--package-dir",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIR",
+        help="Directory containing local package files (repeatable)",
+    )
+    push_packages.add_argument(
+        "--manifest",
+        type=Path,
+        metavar="JSON",
+        help="Push all package files from a package-bundle manifest",
+    )
+
+    package_inventory = commands.add_parser(
+        "package-inventory",
+        help="Retrieve model, release, architecture, repositories and installed packages",
+    )
+    add_device_option(package_inventory)
+    package_inventory.add_argument("--host", required=True)
+    package_inventory.add_argument("--output", type=Path, required=True)
+
+    package_download = commands.add_parser(
+        "package-download",
+        help="Download a package and transitive dependencies for an inventory",
+    )
+    package_download.add_argument("--inventory", type=Path, required=True)
+    package_download.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Package name (repeatable)",
+    )
+    package_download.add_argument(
+        "--output",
+        type=Path,
+        default=ROOT / "offline-packages",
+        help="Directory for downloaded packages and bundle manifest",
+    )
+    package_download.add_argument(
+        "--timeout",
+        type=int,
+        default=60,
+        help="Repository download timeout in seconds",
+    )
 
     args = parser.parse_args()
     try:
@@ -1446,6 +1899,12 @@ def main() -> int:
             configure_vlans(args)
         elif args.command == "autowan":
             manage_autowan(args)
+        elif args.command == "package-inventory":
+            collect_package_inventory(args)
+        elif args.command == "package-download":
+            download_package_bundle(args)
+        elif args.command == "push-packages":
+            push_local_packages(args)
         elif args.command == "vlan-confirm":
             finish_vlan_change(args, "confirm")
         else:

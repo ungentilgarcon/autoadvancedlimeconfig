@@ -75,8 +75,10 @@ is_excluded() {
 # Physical Ethernet ports currently bridged into br-lan.
 candidates() {
     sec=$(bridge_section)
-    [ -n "$sec" ] || return 0
-    for port in $(uci -q get "$sec.ports" 2>/dev/null); do
+    [ -n "$sec" ] && ports=$(uci -q get "$sec.ports" 2>/dev/null) || ports=""
+    wan_dev=$(uci -q get network.wan.device 2>/dev/null || true)
+    [ -n "$wan_dev" ] && ports="$ports $wan_dev"
+    for port in $ports; do
         case "$port" in
             ''|bat*|wlan*|*.*|*@*|anygw*) continue ;;
         esac
@@ -106,9 +108,32 @@ uplink_free() {
         [ "$(uci -q get network.wan.proto)" = dhcp ] || return 1
         dev=$(uci -q get network.wan.device || true)
         [ -n "$dev" ] || return 1
-        [ "$(carrier "$dev")" = 1 ] && return 1
+        [ "$(carrier "$dev")" = 1 ] || return 0
+        for host in $(opt ping_hosts "8.8.8.8 1.1.1.1 9.9.9.9"); do
+            ping -c 1 -W 3 -I "$dev" "$host" >/dev/null 2>&1 && return 1
+        done
+        return 0
     fi
     return 0
+}
+
+clear_broken_wan() {
+    [ -z "$(state_get promoted_port)" ] || return 0
+    uci -q get network.wan >/dev/null 2>&1 || return 0
+    [ "$(uci -q get network.wan.proto)" = dhcp ] || return 0
+    dev=$(uci -q get network.wan.device || true)
+    [ -n "$dev" ] || return 0
+    uplink_free && return 0
+
+    zone=$(wan_zone_section || true)
+    uci -q delete network.wan
+    if [ -n "$zone" ]; then
+        uci -q del_list "$zone.network=wan" || true
+    fi
+    uci commit network
+    uci commit firewall
+    reload_services
+    log "removed broken WAN configuration (device=$dev; no public ping)"
 }
 
 reload_services() {
@@ -124,7 +149,7 @@ probe_port() {
     lease="$RUN/lease.$port"
     rm -f "$lease"
     secs=$(opt probe_seconds 4)
-    hosts=$(opt ping_hosts "1.1.1.1 9.9.9.9")
+    hosts=$(opt ping_hosts "8.8.8.8 1.1.1.1 9.9.9.9")
 
     ip link set dev "$port" nomaster 2>/dev/null || { rm -f "$lease"; return 1; }
     ip link set dev "$port" up
@@ -141,7 +166,7 @@ probe_port() {
         lan_ip=$(uci -q get network.lan.ipaddr || true)
         lan_mask=$(uci -q get network.lan.netmask || true)
         mesh_net=$(ipcalc.sh "$lan_ip" "$lan_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
-        lease_net=$(ipcalc.sh "$lease_ip" "$lan_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
+        lease_net=$(ipcalc.sh "$lease_ip" "$lease_mask" 2>/dev/null | sed -n 's/^NETWORK=//p')
         if [ -n "$mesh_net" ] && [ "$mesh_net" = "$lease_net" ]; then
             log "$port: DHCP offer is inside the mesh subnet, treating as LAN"
         else
@@ -200,8 +225,14 @@ promote_port() {
         uci set system.watchping=watchping
         uci set system.watchping.interface=wan
         uci set system.watchping.timeout=2m
-        uci set system.watchping.pinghosts=8.8.8.8
+        uci set system.watchping.pinghosts="8.8.8.8 1.1.1.1"
         uci set system.watchping.pinginterval=20s
+        uci commit system
+    else
+        uci set system.watchping.interface=wan
+        uci set system.watchping.pinghosts="8.8.8.8 1.1.1.1"
+        uci set system.watchping.pinginterval=20s
+        uci set system.watchping.timeout=2m
         uci commit system
     fi
     [ -x /etc/init.d/watchping ] && /etc/init.d/watchping restart
@@ -260,6 +291,7 @@ run_daemon() {
     boot_probe=0
     [ "$uptime_s" -lt 300 ] && boot_probe=1
     reconcile
+    clear_broken_wan
 
     while :; do
         promoted=$(state_get promoted_port)
@@ -301,8 +333,18 @@ run_daemon() {
 show_status() {
     echo "enabled: $(opt enabled 0)"
     echo "promoted WAN port: $(state_get promoted_port)"
-    echo "wan interface device: $(uci -q get network.wan.device || echo none)"
-    echo "watchping: $(uci -q get system.watchping.interface || echo missing)"
+    wan_dev=$(uci -q get network.wan.device || echo none)
+    echo "wan interface device: $wan_dev"
+    echo "wan interface proto: $(uci -q get network.wan.proto || echo missing)"
+    echo "watchping interface: $(uci -q get system.watchping.interface || echo missing)"
+    echo "watchping hosts: $(uci -q get system.watchping.pinghosts || echo missing)"
+    echo "default routes:"
+    ip route | sed -n 's/^/  /p' | grep '^  default' || true
+    echo "WAN status:"
+    if [ "$wan_dev" != none ]; then
+        ubus call network.interface.wan status 2>/dev/null |
+            sed -n 's/^/  /p' | head -40
+    fi
     echo "candidate LAN ports:"
     for port in $(candidates); do
         echo "  $port carrier=$(carrier "$port")"
@@ -327,7 +369,7 @@ configure() {
             uci set "$CFG.settings.enabled=1"
             [ -n "$(uci -q get "$CFG.settings.probe_seconds")" ] || uci set "$CFG.settings.probe_seconds=4"
             [ -n "$(uci -q get "$CFG.settings.down_seconds")" ] || uci set "$CFG.settings.down_seconds=20"
-            [ -n "$(uci -q get "$CFG.settings.ping_hosts")" ] || uci set "$CFG.settings.ping_hosts=1.1.1.1 9.9.9.9"
+            [ -n "$(uci -q get "$CFG.settings.ping_hosts")" ] || uci set "$CFG.settings.ping_hosts=8.8.8.8 1.1.1.1 9.9.9.9"
             ;;
         disable) uci set "$CFG.settings.enabled=0" ;;
         *) echo "Usage: $0 configure enable|disable" >&2; exit 2 ;;

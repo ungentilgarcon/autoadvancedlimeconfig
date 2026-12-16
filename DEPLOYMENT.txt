@@ -75,6 +75,26 @@ network unchanged. VLAN 30 and Ethernet port tagging are not
 implemented. Do not pass an unreviewed UCI-defaults script with --uci-defaults.
 
 Automatic WAN detection (any LAN port with Internet becomes a WAN uplink;
-batman-adv picks the gateway):
+Babel announces the gateway):
 
   python3 deploy-libremesh.py autowan --device BOARD --host root@HOST [--action enable|disable|status]
+
+Push locally downloaded packages over SSH without repository access:
+
+  python3 deploy-libremesh.py push-packages --device BOARD --host root@HOST \
+    --package-dir /path/to/packages
+
+Retrieve model/package inventory while the router is reachable:
+
+  python3 deploy-libremesh.py package-inventory --device BOARD --host root@HOST \
+    --output inventories/BOARD.json
+
+Download a package and transitive dependencies with local Internet access:
+
+  python3 deploy-libremesh.py package-download --inventory inventories/BOARD.json \
+    --package PACKAGE --output offline-bundles/BOARD
+
+Push the exact dependency bundle later:
+
+  python3 deploy-libremesh.py push-packages --device BOARD --host root@HOST \
+    --manifest offline-bundles/BOARD/package-bundle.json

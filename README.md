@@ -330,7 +330,7 @@ A small daemon (`/usr/sbin/picot-autowan`, procd). The promoted port simply
    (Aruba) or the physical `wan` port has no cable (Redmi).
 3. Detaches the port from the bridge for a few seconds and requests DHCP. The
    offer is rejected if malformed or inside the mesh subnet (another mesh node).
-4. Pings public hosts (`1.1.1.1`, `9.9.9.9`) through the port. On success it
+4. Pings public hosts (`8.8.8.8`, `1.1.1.1`, `9.9.9.9`) through the port. On success it
    sets `network.wan.device` to that port (`proto dhcp`), makes sure `wan` is in
    the firewall `wan` zone, and restarts `watchping`. The original settings are
    saved and restored on demotion. Otherwise the port goes back to the bridge.
@@ -368,6 +368,243 @@ Caveats (not yet tested on hardware; pilot on one node with console access):
   rogue DHCP server) will be treated as an uplink. Use `exclude_ports` for
   ports that must never become WAN.
 - The mesh subnet check assumes the node's LAN is `network.lan`.
+
+### Deploying and correcting automatic gateways
+
+Automatic gateway support has two parts:
+
+1. `picot-autowan` detects an Internet-capable Ethernet port and promotes it
+   to the LibreMesh `wan` interface.
+2. `watchping` plus `babeld-auto-gw-mode` verify Internet reachability and
+   advertise or withdraw the Babel default route for that node.
+
+The firmware package manifest includes `watchping` and
+`babeld-auto-gw-mode`. The `autowan` deployment command also attempts to install
+them on an already-flashed node.
+
+#### Offline package push
+
+When the mesh uplink itself is down, local `.ipk` or `.apk` packages can be
+copied over SSH from the deployment computer. The option is explicit and is not
+used for normal deployments:
+
+```sh
+python3 deploy-libremesh.py autowan \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP \
+  --local-packages /path/to/downloaded-packages
+```
+
+The directory may contain `watchping`, `babeld-auto-gw-mode`, `kmod-*`, and
+dependency `.ipk` packages (or matching `.apk` packages). The script uploads
+only regular files ending in `.ipk` or `.apk`, installs them with `opkg` or
+`apk`, and does not run `opkg update` or attempt to download missing packages.
+Package compatibility and architecture (`ipq40xx/generic` for AP-303,
+`mediatek/filogic` for the Redmi) remain the operator's responsibility.
+
+Recommended local cache layout:
+
+```text
+offline-packages/
+  watchping_*.ipk
+  babeld-auto-gw-mode_*.ipk
+  dependencies_*.ipk
+```
+
+This does not replace a complete firmware image. It is useful for recovering
+installed LibreMesh systems when SSH and the mesh transport still work but public
+Internet access and package repositories do not.
+
+### Model-specific offline package bundles
+
+For a full dependency-closed offline deployment, use three separate phases.
+This allows the network connection to change between inventory, download, and
+push operations.
+
+#### 1. Retrieve the router inventory
+
+While SSH can reach a router:
+
+```sh
+python3 deploy-libremesh.py package-inventory \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP \
+  --output ./inventories/aruba-ap-303.json
+```
+
+The inventory records the board, OpenWrt release data, package-manager
+architecture order, installed packages, and `src/gz` repositories. It does not
+download packages. Create separate inventories for different models.
+
+#### 2. Download the target package and dependencies locally
+
+Later, while the deployment computer has Internet access:
+
+```sh
+python3 deploy-libremesh.py package-download \
+  --inventory ./inventories/aruba-ap-303.json \
+  --package watchping \
+  --package babeld-auto-gw-mode \
+  --output ./offline-bundles/aruba-ap-303
+```
+
+The downloader reads `Packages.gz` or `Packages` indexes from the router's
+own repository URLs, resolves transitive `Depends` entries, excludes packages
+already installed, chooses compatible package architectures, verifies SHA-256
+when the index provides one, and writes:
+
+```text
+offline-bundles/aruba-ap-303/
+  package-bundle.json
+  *.ipk
+```
+
+The manifest includes the exact board and package filenames. It is not a
+cross-device bundle.
+
+#### 3. Push and apply the bundle
+
+Later, after reconnecting to the mesh:
+
+```sh
+python3 deploy-libremesh.py push-packages \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP \
+  --manifest ./offline-bundles/aruba-ap-303/package-bundle.json
+```
+
+The push command rechecks the remote board, rejects mismatched firmware
+hardware, uploads the exact bundle files, runs `opkg install` without invoking
+`opkg update`, and removes the temporary upload directory.
+
+For several routers of the same model, reuse the same inventory and manifest;
+the script may push the bundle to each router of that board type. Create a
+separate inventory and bundle for each different model or firmware release.
+
+#### General local package push
+
+The offline package capability is available for any purpose, not only
+`autowan`:
+
+```sh
+python3 deploy-libremesh.py push-packages \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP \
+  --package-dir ./offline-packages
+
+python3 deploy-libremesh.py push-packages \
+  --device redmi-ax6000-ubootmod \
+  --host root@10.100.159.52 \
+  --package ./watchping.ipk \
+  --package ./babeld-auto-gw-mode.ipk
+```
+
+`--package-dir` and `--package` are repeatable. Directories are scanned for
+regular `.ipk` and `.apk` files. No package feed is queried, and the script does
+not run `opkg update`. It uses `opkg install` for `.ipk` files and
+`apk add --allow-untrusted` for `.apk` files. Package dependencies must either
+already be installed or be included in the same push.
+
+#### First-time rollout
+
+From a computer that can reach the mesh:
+
+```sh
+python3 deploy-libremesh.py autowan \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP
+```
+
+Use the node's stable `10.100.0.0/16` address, not a `.home` or USB-hotspot
+address. Do not use the device hostname unless DNS/LLMNR resolves it from the
+connected computer.
+
+Check the result:
+
+```sh
+python3 deploy-libremesh.py autowan \
+  --device aruba-ap-303 \
+  --host root@ARUBA_MESH_IP \
+  --action status
+```
+
+On the node, verify all of the following:
+
+```sh
+/usr/sbin/picot-autowan status
+ubus call network.interface.wan status
+ip route
+ip route get 8.8.8.8
+uci show system.watchping
+ping -c 3 -I "$(uci -q get network.wan.device)" 8.8.8.8
+logread | grep -iE 'autowan|watchping|babel|dhcp|wan' | tail -50
+```
+
+The node is a usable gateway only when it has a DHCP/working uplink route,
+answers public ping tests, has `watchping` enabled, and Babel has received or
+published the default route. A reply such as
+`From 192.168.0.254 Destination Net Unreachable` indicates that stale
+`192.168.0.254` state is still in use.
+
+#### Recovering an existing stale WAN
+
+Run on the affected node:
+
+```sh
+uci -q delete network.wan
+uci -q delete network.wan6
+uci commit network
+/etc/init.d/network reload
+/etc/init.d/picot-autowan restart 2>/dev/null || true
+```
+
+Then plug or replug the Internet Ethernet link and wait for the daemon to
+detect it. To remove stale DHCP state immediately:
+
+```sh
+ip route del default 2>/dev/null || true
+/etc/init.d/network reload
+ubus call network.interface.wan up
+```
+
+Do not run these recovery commands merely to suppress a transient gateway
+outage. Use local console access or a currently reachable mesh address, and
+confirm the uplink cable and upstream DHCP server before clearing the route.
+
+The hardened daemon now:
+
+- rejects DHCP leases in the mesh subnet;
+- validates public reachability with `8.8.8.8`, `1.1.1.1`, and `9.9.9.9`;
+- removes an existing DHCP `wan` configuration that has no public reachability;
+- includes the existing WAN device as a detection candidate;
+- recreates `watchping` and gives it both public ping hosts;
+- preserves the original WAN state for demotion;
+- persists itself and its UCI settings through firmware sysupgrade.
+
+#### IP discovery and SSH
+
+First SSH to a known node using a reachable mesh address:
+
+```sh
+batctl meshif bat0 neighbors
+batctl meshif bat0 originators
+cat /tmp/dhcp.leases
+ip neigh
+ip route
+```
+
+From Windows, after connecting to `villapicot` and obtaining a `10.100.x.x`
+address:
+
+```powershell
+ping 10.100.0.1
+Resolve-DnsName PICOT-ap-0e9f34
+Test-NetConnection ARUBA_MESH_IP -Port 22
+ssh root@ARUBA_MESH_IP
+```
+
+Use `--host root@ARUBA_MESH_IP` with the actual address. Hostname discovery is
+not a substitute for a known reachable mesh address.
 
 ## Firmware Selector and package selection
 
